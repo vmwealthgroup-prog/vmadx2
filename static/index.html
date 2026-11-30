@@ -146,7 +146,18 @@ async function api(p,body){let j;try{const r=await fetch("/api/"+p,{method:"POST
  toast(j.message||"OK",j.ok===false);load();return j}
 function login(){api("login",{totp:$("totp").value});$("totp").value=""}
 function goLive(){const c=prompt("REAL MONEY ORDERS will be placed in your Kotak account.\nType LIVE to confirm:");if(c)api("live",{enable:true,confirm:c})}
-async function kotak(w){const j=await (await fetch("/api/kotak/"+w)).json();$("kotakCard").style.display="block";$("kotakTitle").textContent="Kotak "+w;$("kotakData").textContent=j.ok?JSON.stringify(j.data,null,1):j.message}
+async function kotak(w){
+ const box=$("kotakData");$("kotakCard").style.display="block";$("kotakTitle").textContent="Kotak "+w;
+ box.textContent="Loading "+w+"...";
+ try{
+  const r=await fetch("/api/kotak/"+w);
+  const j=await r.json();
+  if(!r.ok||j.ok===false)throw new Error(j.message||"Kotak request failed (HTTP "+r.status+")");
+  box.textContent=Array.isArray(j.data)&&j.data.length===0
+   ?"Kotak connected, but no "+w+" records were returned."
+   :JSON.stringify(j.data,null,2);
+ }catch(e){box.textContent="Could not load Kotak "+w+": "+e.message+"\\nCheck Kotak login and session, then try again."}
+}
 function buildSettings(st){const g=$("setGrid");g.innerHTML="";FIELDS.forEach(([k,l,t])=>{let h;
  if(t==="sel")h=`<select id="s_${k}">${st.underlyings.map(u=>`<option>${u}</option>`).join("")}</select>`;
  else if(t==="tf")h=`<select id="s_${k}">${["1m","5m","15m","30m","60m","1d"].map(u=>`<option>${u}</option>`).join("")}</select>`;
