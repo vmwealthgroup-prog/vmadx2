@@ -19,12 +19,36 @@ def _first(d: dict, *keys, default=None):
 
 
 def _rows(resp):
+    """Normalize Kotak SDK list responses without hiding broker-side errors."""
     if isinstance(resp, list):
         return resp
-    if isinstance(resp, dict):
-        for k in ("data", "message", "result"):
-            if isinstance(resp.get(k), list):
-                return resp[k]
+    if not isinstance(resp, dict):
+        return []
+
+    status = str(_first(resp, "stat", "status", "Status", default="")).strip().lower()
+    if status in ("not_ok", "error", "failed", "failure"):
+        detail = _first(resp, "emsg", "Error Message", "Error", "error", "message",
+                        default="Kotak API returned an unsuccessful response")
+        raise RuntimeError(f"Kotak API error: {detail}")
+
+    error = _first(resp, "Error Message", "Error", "error_message", "error")
+    if error not in (None, "", False):
+        raise RuntimeError(f"Kotak API error: {error}")
+
+    # SDK versions wrap order/position rows under different keys.
+    for key in ("data", "message", "result", "orders", "orderBook",
+                "order_book", "positions", "positionBook", "position_book", "records"):
+        value = resp.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            rows = _rows(value)
+            if rows:
+                return rows
+
+    # Some SDK responses return a single record instead of a list.
+    if any(key in resp for key in ("nOrdNo", "order_id", "pSymbol", "trading_symbol")):
+        return [resp]
     return []
 
 
