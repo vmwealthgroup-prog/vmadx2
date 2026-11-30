@@ -170,7 +170,7 @@ class Trader:
         df = closed_only(self._candles(), s["timeframe"])
         self.update_spot(force=True)
         ev = evaluate(df, s)
-        ind = ev.pop("ind")
+        ind = ev.pop("indicators")
         tail = ind.tail(150)
         self.chart = [
             {"t": str(i), "o": round(r.open, 2), "h": round(r.high, 2), "l": round(r.low, 2), "c": round(r.close, 2),
@@ -297,7 +297,7 @@ class Trader:
         self.position = {
             "side": side, "symbol": symbol, "token": token, "qty": qty, "strike": strike,
             "entry_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "entry_underlying": ev["price"],
-            "entry_premium": premium, "stop": stop, "initial_stop": stop, "best": ev["price"],
+            "entry_premium": premium, "stop": stop, "initial_stop": stop, "best_price": ev["price"],
             "tsl_active": False, "order_no": r["order_no"], "mode": "LIVE" if self.live else "PAPER",
             "ltp_underlying": ev["price"], "ltp_premium": premium, "pnl": 0.0,
         }
