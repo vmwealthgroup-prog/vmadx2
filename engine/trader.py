@@ -55,6 +55,7 @@ class Trader:
         self.spot_time = None
         self._spot_ts = 0.0
         self._last_data_refresh = 0.0
+        self._premium_quote_ts = 0.0
 
     # ---------------- helpers ----------------
     def event(self, msg: str, level: str = "info"):
@@ -334,7 +335,9 @@ class Trader:
     def _mark_to_market(self, ev: dict):
         pos = self.position
         pos["ltp_underlying"] = ev["price"]
-        if pos.get("token") and self.kotak.logged_in:
+        if (pos.get("token") and self.kotak.logged_in and
+                time.time() - self._premium_quote_ts >= 3):
+            self._premium_quote_ts = time.time()
             p = self.kotak.ltp(pos["token"])
             if p:
                 pos["ltp_premium"] = p
