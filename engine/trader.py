@@ -54,6 +54,8 @@ class Trader:
         self.spot = None
         self.spot_time = None
         self._spot_ts = 0.0
+        self._last_data_refresh = 0.0
+        self._premium_quote_ts = 0.0
 
     # ---------------- helpers ----------------
     def event(self, msg: str, level: str = "info"):
@@ -121,21 +123,28 @@ class Trader:
             if "underlying" in new and "lot_size" not in new:
                 self.settings["lot_size"] = config.UNDERLYINGS[self.settings["underlying"]]["lot"]
             self.last_candle = None
+            self._last_data_refresh = 0.0
+            if self.kotak.logged_in:
+                self.start_market_feed()
             self.event("Settings updated")
 
     # ---------------- main loop ----------------
     def _loop(self):
+        # Monitor state every second. Historical candles are fetched only at the
+        # configured poll interval; never hammer the historical REST endpoint.
         while self.running:
             try:
-                self.tick()
+                interval = max(1, int(self.settings["poll_seconds"]))
+                refresh = (not self.last_eval or
+                           time.monotonic() - self._last_data_refresh >= interval)
+                self.tick(refresh_data=refresh)
+                if refresh:
+                    self._last_data_refresh = time.monotonic()
                 self.last_error = ""
             except Exception as e:  # noqa: BLE001
                 self.last_error = str(e)
                 self.event(f"Loop error: {e}", "error")
-            for _ in range(int(self.settings["poll_seconds"])):
-                if not self.running:
-                    break
-                time.sleep(1)
+            time.sleep(1)
 
     def _candles(self):
         s = self.settings
@@ -152,8 +161,17 @@ class Trader:
         self.data_source = "YAHOO (delayed)"
         return df
 
+    def start_market_feed(self):
+        """Subscribe to the selected index after a successful Kotak login."""
+        name = config.UNDERLYINGS[self.settings["underlying"]]["kotak"]
+        self.kotak.start_index_feed(name)
+
     def update_spot(self, force: bool = False):
-        """Live index LTP from Kotak quotes (throttled to one call per 3 s)."""
+        """Prefer the WebSocket tick; use throttled REST quotes only as fallback."""
+        quote = self.kotak.index_quote()
+        if quote and self.kotak._feed_name == config.UNDERLYINGS[self.settings["underlying"]]["kotak"]:
+            self.spot, self.spot_time = quote["price"], quote["time"]
+            return
         if not force and time.time() - self._spot_ts < 3:
             return
         self._spot_ts = time.time()
@@ -182,14 +200,23 @@ class Trader:
         self.last_eval = ev
         return ev
 
-    def tick(self):
+    def tick(self, refresh_data: bool = True):
         with self.lock:
             self.reset_day_if_needed()
             t = now_ist()
             self.last_tick = t.strftime("%H:%M:%S")
             s = self.settings
-            ev = self.refresh_data()
-            new_candle = ev.get("time") != self.last_candle
+            if self.kotak.logged_in:
+                self.start_market_feed()
+            ev = self.refresh_data() if refresh_data else self.last_eval
+            if not ev:
+                return
+            self.update_spot()
+            # Use the streaming underlying price for position display/P&L estimates.
+            if self.spot is not None:
+                ev = dict(ev)
+                ev["price"] = self.spot
+            new_candle = refresh_data and ev.get("time") != self.last_candle
             self.last_candle = ev.get("time")
 
             if self.position:
@@ -308,7 +335,9 @@ class Trader:
     def _mark_to_market(self, ev: dict):
         pos = self.position
         pos["ltp_underlying"] = ev["price"]
-        if pos.get("token") and self.kotak.logged_in:
+        if (pos.get("token") and self.kotak.logged_in and
+                time.time() - self._premium_quote_ts >= 3):
+            self._premium_quote_ts = time.time()
             p = self.kotak.ltp(pos["token"])
             if p:
                 pos["ltp_premium"] = p
@@ -383,5 +412,6 @@ class Trader:
                 "last_error": self.last_error, "last_tick": self.last_tick,
                 "market_open": self.market_open(now_ist()), "data_source": self.data_source,
                 "data_note": self.data_note, "spot": self.spot, "spot_time": self.spot_time,
+                "feed_status": self.kotak.feed_status, "feed_error": self.kotak.feed_error,
                 "version": config.APP_VERSION, "server_time": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
             }
