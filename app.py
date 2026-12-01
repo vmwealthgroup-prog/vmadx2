@@ -68,7 +68,10 @@ def settings(body: dict = Body(...)):
 
 @app.post("/api/login")
 def login(body: dict = Body(default={})):
-    return trader.kotak.login(str(body.get("totp", "")).strip())
+    result = trader.kotak.login(str(body.get("totp", "")).strip())
+    if result.get("ok"):
+        trader.start_market_feed()
+    return result
 
 
 @app.post("/api/logout")
