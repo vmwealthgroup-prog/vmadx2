@@ -7,6 +7,7 @@ tries several keys and logs the raw response when it cannot understand it.
 import datetime as dt
 import logging
 import time
+import threading
 
 log = logging.getLogger("kotak")
 
@@ -80,7 +81,7 @@ class KotakNeo:
             return
         self.stop_index_feed()
         import asyncio
-        stop_event = __import__("threading").Event()
+        stop_event = threading.Event()
         self._feed_stop = stop_event
         self._feed_name = name
         self.feed_status = "CONNECTING"
@@ -121,7 +122,6 @@ class KotakNeo:
                 self.feed_status = "ERROR"
                 log.exception("Kotak index feed stopped")
 
-        import threading
         self._feed_thread = threading.Thread(target=worker, name="kotak-index-feed", daemon=True)
         self._feed_thread.start()
 
