@@ -62,6 +62,84 @@ class KotakNeo:
         self._data_key = None
         self._sym_cache = {}
 
+        self._feed_thread = None
+        self._feed_stop = None
+        self._feed_name = None
+        self.feed_status = "OFF"
+        self.feed_error = ""
+        self.latest_index_price = None
+        self.latest_index_time = None
+
+    # ---------- authenticated live index feed ----------
+    def start_index_feed(self, name: str):
+        """Start Kotak's authenticated SFeed index stream in a background thread."""
+        if not (self.client and self.logged_in):
+            self.feed_status = "LOGIN REQUIRED"
+            return
+        if self._feed_thread and self._feed_thread.is_alive() and self._feed_name == name:
+            return
+        self.stop_index_feed()
+        import asyncio
+        stop_event = __import__("threading").Event()
+        self._feed_stop = stop_event
+        self._feed_name = name
+        self.feed_status = "CONNECTING"
+        self.feed_error = ""
+
+        def worker():
+            async def consume():
+                from neo_api_client.websocket.feed import WsToken
+                while not stop_event.is_set():
+                    try:
+                        async with self.client.create_websocket() as ws:
+                            await ws.subscribe_index([WsToken("nse_cm", name)])
+                            self.feed_status = "CONNECTED"
+                            self.feed_error = ""
+                            async for message in ws:
+                                if stop_event.is_set():
+                                    break
+                                value = (message.get("last_traded_price") if isinstance(message, dict)
+                                         else getattr(message, "last_traded_price", None))
+                                if value not in (None, ""):
+                                    self.latest_index_price = float(value)
+                                    self.latest_index_time = dt.datetime.now(
+                                        dt.timezone(dt.timedelta(hours=5, minutes=30))
+                                    ).strftime("%H:%M:%S")
+                    except Exception as exc:  # noqa: BLE001
+                        if not stop_event.is_set():
+                            self.feed_error = str(exc)
+                            self.feed_status = "RECONNECTING"
+                            log.warning("Kotak index feed error: %s", exc)
+                    if not stop_event.is_set():
+                        await asyncio.sleep(2)
+                self.feed_status = "OFF"
+
+            try:
+                asyncio.run(consume())
+            except Exception as exc:  # noqa: BLE001
+                self.feed_error = str(exc)
+                self.feed_status = "ERROR"
+                log.exception("Kotak index feed stopped")
+
+        import threading
+        self._feed_thread = threading.Thread(target=worker, name="kotak-index-feed", daemon=True)
+        self._feed_thread.start()
+
+    def stop_index_feed(self):
+        if self._feed_stop:
+            self._feed_stop.set()
+        if self._feed_thread and self._feed_thread.is_alive():
+            self._feed_thread.join(timeout=1)
+        self._feed_thread = None
+        self._feed_name = None
+        self.feed_status = "OFF"
+
+    def index_quote(self):
+        if self.latest_index_price is None:
+            return None
+        return {"price": self.latest_index_price, "time": self.latest_index_time,
+                "status": self.feed_status, "error": self.feed_error}
+
     # ---------- market data (needs only consumer key, no TOTP) ----------
     def data_client(self):
         key = self.cfg.get("consumer_key", "")
