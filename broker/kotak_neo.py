@@ -220,6 +220,7 @@ class KotakNeo:
             return self._fail(f"Login error: {e}")
 
     def logout(self):
+        self.stop_index_feed()
         try:
             if self.client:
                 self.client.logout()
