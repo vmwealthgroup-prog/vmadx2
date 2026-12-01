@@ -45,7 +45,17 @@ class Trader:
         self.last_candle = None
         self.day = now_ist().date()
         self.day_trades = 0
+
+        # Separate realised P&L by execution mode
+        self.paper_day_pnl = 0.0
+        self.live_day_pnl = 0.0
+
+        # Legacy compatibility: mirrors the active mode's daily P&L
         self.day_pnl = 0.0
+
+        self.paper_trades = []
+        self.live_trades = []
+
         self.halted_reason = ""
         self.last_error = ""
         self.last_tick = None
@@ -72,9 +82,13 @@ class Trader:
     def reset_day_if_needed(self):
         d = now_ist().date()
         if d != self.day:
-            self.day, self.day_trades, self.day_pnl, self.halted_reason = d, 0, 0.0, ""
+            self.day = d
+            self.day_trades = 0
+            self.paper_day_pnl = 0.0
+            self.live_day_pnl = 0.0
+            self.day_pnl = 0.0
+            self.halted_reason = ""
             self.event("New trading day: counters reset")
-
     # ---------------- controls ----------------
     def start(self):
         with self.lock:
@@ -242,46 +256,112 @@ class Trader:
             if self.day_trades >= int(s["max_trades_per_day"]):
                 self.halted_reason = "Max trades per day reached"
                 return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
-            if self.day_pnl <= -abs(float(s["max_daily_loss"])):
+
+            active_day_pnl = self.live_day_pnl if self.live else self.paper_day_pnl
+            self.day_pnl = active_day_pnl
+
+            if active_day_pnl <= -abs(float(s["max_daily_loss"])):
                 self.halted_reason = "Max daily loss reached"
                 return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
+
             self.enter_position(ev)
 
     # ---------------- orders ----------------
+
     def _execute(self, b, symbol: str, token, qty: int, side: str, widen: float = 1.0) -> dict:
-        """Place one LIMIT order at LTP +/- buffer and wait. (SEBI: no market orders for retail algos.)
-        Unfilled orders are cancelled. Returns {"state": filled|dead|unknown, ...}."""
+        """Execute one order and accept only explicitly confirmed fills."""
+        qty = int(qty)
+        side = str(side).upper()
+
+        if qty <= 0:
+            raise ValueError("Order quantity must be positive")
+        if side not in ("B", "S"):
+            raise ValueError("Order side must be B or S")
+
         s = self.settings
         live = b is self.kotak
-        ltp = self.kotak.ltp(token) if (token and self.kotak.logged_in) else None
+
+        ltp = self.kotak.ltp(token) if live and token else None
         price = None
+
         if live:
-            if not ltp:
-                raise RuntimeError(f"No live price for {symbol} - cannot set limit price")
+            if not ltp or float(ltp) <= 0:
+                raise RuntimeError(f"No valid live price for {symbol} - cannot set limit price")
+
             buf = min(float(s["limit_buffer_pct"]) * widen, 20.0) / 100.0
-            raw = ltp * (1 + buf) if side == "B" else ltp * (1 - buf)
+            raw = float(ltp) * (1 + buf) if side == "B" else float(ltp) * (1 - buf)
             price = (math.ceil(raw / 0.05) if side == "B" else math.floor(raw / 0.05)) * 0.05
             price = max(round(price, 2), 0.05)
-        o = b.place(symbol, qty, side, price)  # raises if the order was never accepted
-        st = b.order_status(o["order_no"], wait_seconds=10)
-        res = {"order_no": o["order_no"], "avg_price": st.get("avg_price"), "ltp": ltp,
-               "status": st["status"], "reason": st.get("reason", ""), "price": price}
-        if not live or st["status"] in ("complete", "completed", "traded"):
-            return {**res, "state": "filled"}
-        if st["status"] in ("rejected", "cancelled"):
-            return {**res, "state": "dead"}
-        if price is not None:  # limit still open -> cancel it, then re-check (it may have filled meanwhile)
+
+        order = b.place(symbol, qty, side, price)
+        order_no = order.get("order_no")
+
+        if not order_no:
+            raise RuntimeError("Broker did not return an order number")
+
+        def classify(status_data):
+            status_data = status_data if isinstance(status_data, dict) else {}
+
+            status = str(status_data.get("status") or "unknown").strip().lower()
+            filled = status_data.get("filled_quantity")
+            unfilled = status_data.get("unfilled_quantity")
+            reported_qty = status_data.get("quantity")
+
             try:
-                b.cancel(o["order_no"])
-            except Exception as e:  # noqa: BLE001
-                self.event(f"Cancel failed for {o['order_no']}: {e}", "error")
-            st = b.order_status(o["order_no"], wait_seconds=6)
-            res.update(status=st["status"], avg_price=st.get("avg_price"), reason=st.get("reason", ""))
-            if st["status"] in ("complete", "completed", "traded"):
-                return {**res, "state": "filled"}
-            if st["status"] in ("rejected", "cancelled"):
-                return {**res, "state": "dead"}
-        return {**res, "state": "unknown"}
+                filled = int(filled) if filled is not None else None
+                unfilled = int(unfilled) if unfilled is not None else None
+                reported_qty = int(reported_qty) if reported_qty is not None else None
+            except (TypeError, ValueError):
+                filled = None
+
+            terminal = status in (
+                "complete", "completed", "traded", "rejected", "cancelled"
+            )
+
+            if filled is None or filled < 0 or filled > qty:
+                state = "unknown"
+            elif status in ("complete", "completed", "traded") and filled == qty:
+                state = "filled"
+            elif terminal and 0 < filled < qty:
+                state = "partial"
+            elif terminal and status in ("rejected", "cancelled") and filled == 0:
+                state = "dead"
+            else:
+                state = "unknown"
+
+            return {
+                "order_no": str(order_no),
+                "state": state,
+                "status": status,
+                "quantity": reported_qty if reported_qty is not None else qty,
+                "filled_quantity": filled,
+                "unfilled_quantity": unfilled,
+                "avg_price": status_data.get("avg_price"),
+                "ltp": ltp,
+                "reason": status_data.get("reason", ""),
+                "price": price,
+                "terminal": terminal,
+            }
+
+        status_data = b.order_status(order_no, wait_seconds=10)
+        result = classify(status_data)
+
+        if result["state"] != "unknown":
+            return result
+
+        # An unresolved live order must be cancelled and checked again.
+        # Never place another order while the original order may still be active.
+        if live:
+            try:
+                b.cancel(order_no)
+            except Exception as exc:
+                self.event(f"Cancel failed for {order_no}: {exc}", "error")
+
+            status_data = b.order_status(order_no, wait_seconds=6)
+            result = classify(status_data)
+
+        return result
+
 
     def _strike(self, spot: float, side: str) -> int:
         s = self.settings
@@ -289,7 +369,6 @@ class Trader:
         atm = int(round(spot / step) * step)
         off = int(s["strike_offset"]) * step
         return atm + off if side == "CE" else atm - off
-
     def enter_position(self, ev: dict):
         s = self.settings
         side = ev["signal"]
@@ -299,53 +378,139 @@ class Trader:
 
         if self.kotak.logged_in:
             try:
-                opt = self.kotak.find_option(s["underlying"], strike, side, s["expiry"])
+                opt = self.kotak.find_option(
+                    s["underlying"], strike, side, s["expiry"]
+                )
                 symbol, token = opt["trading_symbol"], opt["token"]
                 if opt["lot_size"] > 0:
                     lot_size = opt["lot_size"]
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 if self.live:
-                    return self.event(f"LIVE entry aborted, option lookup failed: {e}", "error")
-                self.event(f"Option lookup failed (paper continues): {e}", "warn")
-        qty = int(s["lots"]) * lot_size
+                    return self.event(
+                        f"LIVE entry aborted, option lookup failed: {e}",
+                        "error",
+                    )
+                self.event(
+                    f"Option lookup failed (paper continues): {e}", "warn"
+                )
+
+        requested_qty = int(s["lots"]) * lot_size
 
         b = self.broker()
         try:
-            r = self._execute(b, symbol, token, qty, "B")
-        except Exception as e:  # noqa: BLE001
+            r = self._execute(
+                b, symbol, token, requested_qty, "B"
+            )
+        except Exception as e:
             return self.event(f"ENTRY ORDER FAILED: {e}", "error")
-        if r["state"] == "dead":
-            return self.event(f"LIVE entry not filled ({r['status']} {r['reason']}) - no position taken", "error")
-        if r["state"] == "unknown":
-            self.event(f"LIVE entry status '{r['status']}' - tracking as open. Verify in Kotak order book!", "error")
 
-        premium = r.get("avg_price") or r.get("ltp")
+        state = r.get("state")
+
+        if state == "dead":
+            return self.event(
+                f"Entry not filled ({r.get('status')} "
+                f"{r.get('reason', '')}) - no position created",
+                "error",
+            )
+
+        if state not in ("filled", "partial"):
+            self.running = False
+            return self.event(
+                f"ENTRY STATUS UNRESOLVED: order {r.get('order_no')} "
+                f"status={r.get('status')}. BOT STOPPED. "
+                f"Verify the order and actual filled quantity in Kotak "
+                f"before restarting.",
+                "error",
+            )
+
+        try:
+            filled_qty = int(r.get("filled_quantity"))
+        except (TypeError, ValueError):
+            filled_qty = 0
+
+        if filled_qty <= 0 or filled_qty > requested_qty:
+            self.running = False
+            return self.event(
+                f"INVALID ENTRY FILL QUANTITY for order "
+                f"{r.get('order_no')}. BOT STOPPED. Verify broker order.",
+                "error",
+            )
+
+        if state == "filled" and filled_qty != requested_qty:
+            self.running = False
+            return self.event(
+                f"ENTRY FILL MISMATCH for order {r.get('order_no')}. "
+                f"BOT STOPPED. Verify broker order.",
+                "error",
+            )
+
+        if state == "partial" and filled_qty >= requested_qty:
+            self.running = False
+            return self.event(
+                f"INVALID PARTIAL FILL for order {r.get('order_no')}. "
+                f"BOT STOPPED. Verify broker order.",
+                "error",
+            )
+
+        premium = r.get("avg_price")
         stop = ev["low"] if side == "CE" else ev["high"]
-        self.position = {
-            "side": side, "symbol": symbol, "token": token, "qty": qty, "strike": strike,
-            "entry_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "entry_underlying": ev["price"],
-            "entry_premium": premium, "stop": stop, "initial_stop": stop, "best_price": ev["price"],
-            "tsl_active": False, "order_no": r["order_no"], "mode": "LIVE" if self.live else "PAPER",
-            "ltp_underlying": ev["price"], "ltp_premium": premium, "pnl": 0.0,
-        }
-        self.day_trades += 1
-        self.event(f"ENTRY {self.position['mode']}: BUY {symbol} x{qty} | spot {ev['price']} | SL {stop:.2f} | {ev['reason']}",
-                   "warn" if self.live else "info")
 
+        self.position = {
+            "side": side,
+            "symbol": symbol,
+            "token": token,
+            "qty": filled_qty,
+            "strike": strike,
+            "entry_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+            "entry_underlying": ev["price"],
+            "entry_premium": premium,
+            "stop": stop,
+            "initial_stop": stop,
+            "best_price": ev["price"],
+            "tsl_active": False,
+            "order_no": r["order_no"],
+            "mode": "LIVE" if self.live else "PAPER",
+            "ltp_underlying": ev["price"],
+            "ltp_premium": premium,
+            "pnl": 0.0,
+        }
+
+        self.day_trades += 1
+
+        fill_label = "PARTIAL FILL" if state == "partial" else "FULL FILL"
+
+        self.event(
+            f"ENTRY {fill_label} {self.position['mode']}: "
+            f"BUY {symbol} x{filled_qty} "
+            f"(requested {requested_qty}) | "
+            f"spot {ev['price']} | SL {stop:.2f} | {ev['reason']}",
+            "warn" if self.live else "info",
+        )
     def _mark_to_market(self, ev: dict):
         pos = self.position
         pos["ltp_underlying"] = ev["price"]
-        if (pos.get("token") and self.kotak.logged_in and
+
+        is_live = pos.get("mode") == "LIVE"
+        if is_live and not (pos.get("token") and self.kotak.logged_in):
+            pos["ltp_premium"] = None
+        elif (pos.get("token") and self.kotak.logged_in and
                 time.time() - self._premium_quote_ts >= 3):
             self._premium_quote_ts = time.time()
             p = self.kotak.ltp(pos["token"])
-            if p:
-                pos["ltp_premium"] = p
-        pos["pnl"] = round(self._pnl(pos, pos.get("ltp_premium"), ev["price"]), 2)
+            pos["ltp_premium"] = p if p is not None else None
+
+        pnl = self._pnl(pos, pos.get("ltp_premium"), ev["price"])
+        pos["pnl"] = round(pnl, 2) if pnl is not None else None
 
     def _pnl(self, pos, exit_premium, exit_underlying):
-        if pos.get("entry_premium") and exit_premium:
-            return (exit_premium - pos["entry_premium"]) * pos["qty"]
+        entry_premium = pos.get("entry_premium")
+        if entry_premium is not None and exit_premium is not None:
+            return (exit_premium - entry_premium) * pos["qty"]
+
+        # Never use the Paper delta estimate for a Live position.
+        if pos.get("mode") == "LIVE":
+            return None
+
         direction = 1 if pos["side"] == "CE" else -1
         return (exit_underlying - pos["entry_underlying"]) * direction * float(self.settings["paper_delta"]) * pos["qty"]
 
@@ -377,16 +542,37 @@ class Trader:
                 return {"ok": False, "message": "Exit not confirmed - check Kotak Neo app"}
 
             spot = self.last_eval.get("price", pos["ltp_underlying"])
-            exit_prem = r.get("avg_price") or r.get("ltp") or pos.get("ltp_premium")
-            pnl = round(self._pnl(pos, exit_prem, spot), 2)
+
+            # Live realised P&L must use the broker's actual exit average price.
+            exit_prem = r.get("avg_price")
+            if not live_pos and exit_prem is None:
+                exit_prem = r.get("ltp")
+            if not live_pos and exit_prem is None:
+                exit_prem = pos.get("ltp_premium")
+
+            pnl_value = self._pnl(pos, exit_prem, spot)
+            pnl = round(pnl_value, 2) if pnl_value is not None else None
+
             trade = {**{k: pos[k] for k in ("mode", "side", "symbol", "qty", "entry_time", "entry_underlying", "entry_premium")},
                      "exit_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "exit_underlying": spot,
                      "exit_premium": exit_prem, "pnl": pnl, "reason": reason}
             self.trades.insert(0, trade)
-            self.day_pnl += pnl
+
+            if live_pos:
+                self.live_trades.insert(0, trade)
+                if pnl is not None:
+                    self.live_day_pnl += pnl
+                self.day_pnl = self.live_day_pnl
+            else:
+                self.paper_trades.insert(0, trade)
+                if pnl is not None:
+                    self.paper_day_pnl += pnl
+                self.day_pnl = self.paper_day_pnl
+
             self.position = None
             self._save_trade(trade)
-            self.event(f"EXIT {trade['mode']}: SELL {trade['symbol']} | {reason} | P&L {pnl:+.2f}",
+            pnl_text = f"{pnl:+.2f}" if pnl is not None else "unavailable (broker fill price missing)"
+            self.event(f"EXIT {trade['mode']}: SELL {trade['symbol']} | {reason} | P&L {pnl_text}",
                        "warn" if live_pos else "info")
             return {"ok": True, "message": f"Exited: {reason}"}
 
@@ -407,8 +593,13 @@ class Trader:
                 "kotak_logged_in": self.kotak.logged_in, "kotak_error": self.kotak.last_error,
                 "settings": self.settings, "underlyings": list(config.UNDERLYINGS.keys()),
                 "signal": self.last_eval, "position": self.position, "trades": self.trades[:50],
+                "paper_trades": self.paper_trades[:50], "live_trades": self.live_trades[:50],
                 "events": list(self.events)[:80], "day_trades": self.day_trades,
-                "day_pnl": round(self.day_pnl, 2), "halted_reason": self.halted_reason,
+                "day_pnl": round(self.day_pnl, 2),
+                "paper_day_pnl": round(self.paper_day_pnl, 2),
+                "live_day_pnl": round(self.live_day_pnl, 2),
+                "combined_day_pnl": round(self.paper_day_pnl + self.live_day_pnl, 2),
+                "halted_reason": self.halted_reason,
                 "last_error": self.last_error, "last_tick": self.last_tick,
                 "market_open": self.market_open(now_ist()), "data_source": self.data_source,
                 "data_note": self.data_note, "spot": self.spot, "spot_time": self.spot_time,

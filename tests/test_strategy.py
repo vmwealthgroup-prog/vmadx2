@@ -33,16 +33,16 @@ def test_evaluate_keys():
 
 def test_trailing_stop_ce_only_tightens():
     s = config.DEFAULT_SETTINGS
-    pos = {"side": "CE", "entry_underlying": 100.0, "best": 100.0, "stop": 95.0, "tsl_active": False}
-    update_trailing_stop(pos, high=103, low=101, atr=2, s=s)   # +3 >= 1*ATR -> stop = 103 - 4 = 99
+    pos = {"side": "CE", "entry_underlying": 100.0, "best_price": 100.0, "stop": 95.0, "tsl_active": False}
+    update_trailing_stop(pos, high=103, low=101, atr=2, settings=s)   # +3 >= 1*ATR -> stop = 103 - 4 = 99
     assert pos["tsl_active"] and pos["stop"] == 99
-    update_trailing_stop(pos, high=101, low=98, atr=2, s=s)    # no loosening
+    update_trailing_stop(pos, high=101, low=98, atr=2, settings=s)    # no loosening
     assert pos["stop"] == 99
     assert stop_hit(pos, high=100, low=98.5)
 
 
 def test_trailing_stop_pe():
     s = config.DEFAULT_SETTINGS
-    pos = {"side": "PE", "entry_underlying": 100.0, "best": 100.0, "stop": 105.0, "tsl_active": False}
-    update_trailing_stop(pos, high=99, low=96, atr=2, s=s)     # best 96 -> stop 100
+    pos = {"side": "PE", "entry_underlying": 100.0, "best_price": 100.0, "stop": 105.0, "tsl_active": False}
+    update_trailing_stop(pos, high=99, low=96, atr=2, settings=s)     # best 96 -> stop 100
     assert pos["stop"] == 100 and stop_hit(pos, high=100.5, low=97)

@@ -311,29 +311,52 @@ class KotakNeo:
         return resp if isinstance(resp, dict) else {"raw": resp}
 
     def order_status(self, order_no: str, wait_seconds: float = 6.0) -> dict:
-        """Poll order book until the order is complete/rejected or timeout."""
+        """Poll Kotak order book and return status, fill quantity and average price."""
         self._need()
         deadline = time.time() + wait_seconds
-        last = {"status": "unknown", "avg_price": None, "reason": ""}
+        last = {
+            "status": "unknown",
+            "avg_price": None,
+            "reason": "",
+            "quantity": None,
+            "filled_quantity": None,
+            "unfilled_quantity": None,
+        }
+
         while time.time() < deadline:
             try:
-                for r in _rows(self.client.order_report()):
-                    if str(_first(r, "nOrdNo", "order_id", default="")) == str(order_no):
-                        st = str(_first(r, "ordSt", "status", default="")).lower()
-                        avg = _first(r, "avgPrc", "avg_price")
-                        last = {"status": st, "avg_price": float(avg) if avg not in (None, "") else None,
-                                "reason": _first(r, "rejRsn", "rejection_reason", default="")}
-                        if st in ("complete", "completed", "traded", "rejected", "cancelled"):
-                            return last
-            except Exception as e:  # noqa: BLE001
+                for row in _rows(self.client.order_report()):
+                    if str(_first(row, "nOrdNo", "order_id", default="")) != str(order_no):
+                        continue
+
+                    status = str(_first(
+                        row, "ordSt", "status", default="unknown"
+                    )).strip().lower()
+
+                    def number(*keys):
+                        value = _first(row, *keys)
+                        try:
+                            return int(float(value)) if value not in (None, "") else None
+                        except (TypeError, ValueError):
+                            return None
+
+                    avg = _first(row, "avgPrc", "avg_price")
+
+                    last = {
+                        "status": status,
+                        "avg_price": float(avg) if avg not in (None, "") else None,
+                        "reason": _first(row, "rejRsn", "rejection_reason", default=""),
+                        "quantity": number("qty", "quantity", "orderQty"),
+                        "filled_quantity": number("fldQty", "filled_quantity", "filledQty"),
+                        "unfilled_quantity": number("unFldSz", "unfilled_quantity", "unfilledQty"),
+                    }
+
+                    if status in ("complete", "completed", "traded", "rejected", "cancelled"):
+                        return last
+
+            except Exception as e:
                 log.warning("order_report error: %s", e)
+
             time.sleep(1.0)
+
         return last
-
-    def positions(self):
-        self._need()
-        return _rows(self.client.positions())
-
-    def orders(self):
-        self._need()
-        return _rows(self.client.order_report())
