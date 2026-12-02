@@ -89,14 +89,14 @@ def logout(request: Request):
 
 
 @app.post("/api/live")
-def live(body: dict = Body(...), request: Request = None):
-    client = request.client.host if request and request.client else "unknown"
+def live(request: Request, body: dict = Body(...)):
+    client = request.client.host if request.client else "unknown"
     enable = bool(body.get("enable"))
     logging.warning(
         "MODE_DIAG endpoint=/api/live client=%s requested_enable=%s live_before=%s referer=%s user_agent=%s",
         client, enable, trader.live,
-        request.headers.get("referer", "-") if request else "-",
-        request.headers.get("user-agent", "-") if request else "-",
+        request.headers.get("referer", "-"),
+        request.headers.get("user-agent", "-"),
     )
     if enable and body.get("confirm") != "LIVE":
         return {"ok": False, "message": "Type LIVE to confirm"}
