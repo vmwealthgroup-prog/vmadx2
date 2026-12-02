@@ -3,7 +3,7 @@ import logging
 import os
 
 import uvicorn
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse
 
 import config
@@ -75,7 +75,13 @@ def login(body: dict = Body(default={})):
 
 
 @app.post("/api/logout")
-def logout():
+def logout(request: Request):
+    client = request.client.host if request.client else "unknown"
+    logging.warning(
+        "MODE_DIAG endpoint=/api/logout client=%s live_before=%s referer=%s user_agent=%s",
+        client, trader.live, request.headers.get("referer", "-"),
+        request.headers.get("user-agent", "-"),
+    )
     if trader.live:
         trader.set_live(False)
     trader.kotak.logout()
@@ -83,10 +89,18 @@ def logout():
 
 
 @app.post("/api/live")
-def live(body: dict = Body(...)):
-    if body.get("enable") and body.get("confirm") != "LIVE":
+def live(body: dict = Body(...), request: Request = None):
+    client = request.client.host if request and request.client else "unknown"
+    enable = bool(body.get("enable"))
+    logging.warning(
+        "MODE_DIAG endpoint=/api/live client=%s requested_enable=%s live_before=%s referer=%s user_agent=%s",
+        client, enable, trader.live,
+        request.headers.get("referer", "-") if request else "-",
+        request.headers.get("user-agent", "-") if request else "-",
+    )
+    if enable and body.get("confirm") != "LIVE":
         return {"ok": False, "message": "Type LIVE to confirm"}
-    return trader.set_live(bool(body.get("enable")))
+    return trader.set_live(enable)
 
 
 @app.post("/api/squareoff")
