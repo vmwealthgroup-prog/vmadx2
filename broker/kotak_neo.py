@@ -6,6 +6,7 @@ tries several keys and logs the raw response when it cannot understand it.
 """
 import datetime as dt
 import logging
+import math
 import time
 import threading
 
@@ -71,6 +72,55 @@ class KotakNeo:
         self.latest_index_price = None
         self.latest_index_time = None
 
+        # Bounded in-memory profiling; no per-tick disk writes.
+        self._profile_lock = threading.Lock()
+        self._profile_samples = {
+            "ws_tick_handler_ms": deque(maxlen=500),
+            "ws_tick_interval_ms": deque(maxlen=500),
+            "ltp_ms": deque(maxlen=500),
+            "order_submit_ms": deque(maxlen=500),
+            "order_confirm_ms": deque(maxlen=500),
+            "cancel_ms": deque(maxlen=500),
+        }
+        self._profile_last_ws_tick = None
+
+    def _profile_add(self, name: str, duration_ms: float):
+        with self._profile_lock:
+            samples = self._profile_samples.get(name)
+            if samples is not None:
+                samples.append(float(duration_ms))
+
+    def _profile_record(self, name: str, started: float):
+        self._profile_add(name, (time.perf_counter() - started) * 1000.0)
+
+    def profile_snapshot(self) -> dict:
+        with self._profile_lock:
+            snapshots = {name: list(values) for name, values in self._profile_samples.items()}
+
+        result = {}
+        for name, values in snapshots.items():
+            if not values:
+                result[name] = {
+                    "count": 0, "last_ms": None, "p50_ms": None,
+                    "p95_ms": None, "p99_ms": None, "max_ms": None,
+                }
+                continue
+            ordered = sorted(values)
+
+            def percentile(p):
+                index = min(len(ordered) - 1, max(0, math.ceil(p * len(ordered)) - 1))
+                return round(ordered[index], 3)
+
+            result[name] = {
+                "count": len(values),
+                "last_ms": round(values[-1], 3),
+                "p50_ms": percentile(0.50),
+                "p95_ms": percentile(0.95),
+                "p99_ms": percentile(0.99),
+                "max_ms": round(ordered[-1], 3),
+            }
+        return result
+
     # ---------- authenticated live index feed ----------
     def start_index_feed(self, name: str):
         """Start Kotak's authenticated SFeed index stream in a background thread."""
@@ -99,6 +149,7 @@ class KotakNeo:
                             async for message in ws:
                                 if stop_event.is_set():
                                     break
+                                tick_started = time.perf_counter()
                                 value = (message.get("last_traded_price") if isinstance(message, dict)
                                          else getattr(message, "last_traded_price", None))
                                 if value not in (None, ""):
@@ -106,6 +157,15 @@ class KotakNeo:
                                     self.latest_index_time = dt.datetime.now(
                                         dt.timezone(dt.timedelta(hours=5, minutes=30))
                                     ).strftime("%H:%M:%S")
+                                    tick_now = time.perf_counter()
+                                    self._profile_record("ws_tick_handler_ms", tick_started)
+                                    with self._profile_lock:
+                                        previous_tick = self._profile_last_ws_tick
+                                        self._profile_last_ws_tick = tick_now
+                                        if previous_tick is not None:
+                                            self._profile_samples["ws_tick_interval_ms"].append(
+                                                (tick_now - previous_tick) * 1000.0
+                                            )
                     except Exception as exc:  # noqa: BLE001
                         if not stop_event.is_set():
                             self.feed_error = str(exc)
@@ -272,6 +332,13 @@ class KotakNeo:
         }
 
     def ltp(self, token: str, segment: str = "nse_fo") -> float | None:
+        started = time.perf_counter()
+        try:
+            return self._ltp_impl(token, segment)
+        finally:
+            self._profile_record("ltp_ms", started)
+
+    def _ltp_impl(self, token: str, segment: str = "nse_fo") -> float | None:
         self._need()
         try:
             resp = self.client.quotes(instrument_tokens=[{"instrument_token": token, "exchange_segment": segment}],
@@ -287,6 +354,13 @@ class KotakNeo:
 
     # ---------- orders ----------
     def place(self, trading_symbol: str, qty: int, side: str, price: float | None = None, tag="vmadx2") -> dict:
+        started = time.perf_counter()
+        try:
+            return self._place_impl(trading_symbol, qty, side, price, tag)
+        finally:
+            self._profile_record("order_submit_ms", started)
+
+    def _place_impl(self, trading_symbol: str, qty: int, side: str, price: float | None = None, tag="vmadx2") -> dict:
         """side = 'B' or 'S'. MIS intraday LIMIT order on nse_fo (SEBI: no market orders for retail algos)."""
         self._need()
         if not (price and price > 0):
@@ -305,12 +379,26 @@ class KotakNeo:
         return {"order_no": str(order_no), "raw": resp}
 
     def cancel(self, order_no: str) -> dict:
+        started = time.perf_counter()
+        try:
+            return self._cancel_impl(order_no)
+        finally:
+            self._profile_record("cancel_ms", started)
+
+    def _cancel_impl(self, order_no: str) -> dict:
         self._need()
         resp = self.client.cancel_order(order_id=str(order_no))
         log.info("cancel_order %s -> %s", order_no, resp)
         return resp if isinstance(resp, dict) else {"raw": resp}
 
     def order_status(self, order_no: str, wait_seconds: float = 6.0) -> dict:
+        started = time.perf_counter()
+        try:
+            return self._order_status_impl(order_no, wait_seconds)
+        finally:
+            self._profile_record("order_confirm_ms", started)
+
+    def _order_status_impl(self, order_no: str, wait_seconds: float = 6.0) -> dict:
         """Poll Kotak order book and return status, fill quantity and average price."""
         self._need()
         deadline = time.time() + wait_seconds
