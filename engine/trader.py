@@ -67,6 +67,48 @@ class Trader:
         self._last_data_refresh = 0.0
         self._premium_quote_ts = 0.0
 
+        # Bounded in-memory profiling; no per-tick disk writes.
+        self._profile_lock = threading.Lock()
+        self._profile_samples = {
+            "adx_refresh_ms": deque(maxlen=500),
+            "execute_total_ms": deque(maxlen=500),
+        }
+
+    def _profile_record(self, name: str, started: float):
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        with self._profile_lock:
+            samples = self._profile_samples.get(name)
+            if samples is not None:
+                samples.append(duration_ms)
+
+    def _profile_snapshot(self) -> dict:
+        with self._profile_lock:
+            snapshots = {name: list(values) for name, values in self._profile_samples.items()}
+
+        result = {}
+        for name, values in snapshots.items():
+            if not values:
+                result[name] = {
+                    "count": 0, "last_ms": None, "p50_ms": None,
+                    "p95_ms": None, "p99_ms": None, "max_ms": None,
+                }
+                continue
+            ordered = sorted(values)
+
+            def percentile(p):
+                index = min(len(ordered) - 1, max(0, math.ceil(p * len(ordered)) - 1))
+                return round(ordered[index], 3)
+
+            result[name] = {
+                "count": len(values),
+                "last_ms": round(values[-1], 3),
+                "p50_ms": percentile(0.50),
+                "p95_ms": percentile(0.95),
+                "p99_ms": percentile(0.99),
+                "max_ms": round(ordered[-1], 3),
+            }
+        return result
+
     # ---------------- helpers ----------------
     def event(self, msg: str, level: str = "info"):
         t = now_ist().strftime("%H:%M:%S")
@@ -198,6 +240,13 @@ class Trader:
             self.data_note = f"Live quote failed: {e}"
 
     def refresh_data(self):
+        started = time.perf_counter()
+        try:
+            return self._refresh_data_impl()
+        finally:
+            self._profile_record("adx_refresh_ms", started)
+
+    def _refresh_data_impl(self):
         s = self.settings
         df = closed_only(self._candles(), s["timeframe"])
         self.update_spot(force=True)
@@ -269,6 +318,13 @@ class Trader:
     # ---------------- orders ----------------
 
     def _execute(self, b, symbol: str, token, qty: int, side: str, widen: float = 1.0) -> dict:
+        started = time.perf_counter()
+        try:
+            return self._execute_impl(b, symbol, token, qty, side, widen)
+        finally:
+            self._profile_record("execute_total_ms", started)
+
+    def _execute_impl(self, b, symbol: str, token, qty: int, side: str, widen: float = 1.0) -> dict:
         """Execute one order and accept only explicitly confirmed fills."""
         qty = int(qty)
         side = str(side).upper()
@@ -604,5 +660,9 @@ class Trader:
                 "market_open": self.market_open(now_ist()), "data_source": self.data_source,
                 "data_note": self.data_note, "spot": self.spot, "spot_time": self.spot_time,
                 "feed_status": self.kotak.feed_status, "feed_error": self.kotak.feed_error,
+                "profiling": {
+                    "engine": self._profile_snapshot(),
+                    "kotak": self.kotak.profile_snapshot(),
+                },
                 "version": config.APP_VERSION, "server_time": now_ist().strftime("%Y-%m-%d %H:%M:%S IST"),
             }
