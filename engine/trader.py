@@ -357,15 +357,21 @@ class Trader:
             if self.running:
                 return {"ok": True, "message": "Already running"}
             self.running = True
-            self.thread = threading.Thread(target=self._loop, daemon=True)
-            self.thread.start()
+            if self.thread is None:  # a guardian thread may still be alive while a position is open
+                self.thread = threading.Thread(target=self._loop, daemon=True)
+                self.thread.start()
             self.event(f"Bot STARTED in {'LIVE' if self.live else 'PAPER'} mode")
             return {"ok": True, "message": "Bot started"}
 
     def stop(self):
+        """Stop taking NEW entries. An open position keeps being managed (stops, 15:15 square-off)."""
         with self.lock:
             self.running = False
-            self.event("Bot STOPPED (open position, if any, is still held - use Square Off)")
+            if self.position:
+                self.event("Bot STOPPED for new entries. The open position is STILL HELD and is still "
+                           "protected by its stop and the square-off time. Use Square Off to close it now.", "warn")
+            else:
+                self.event("Bot STOPPED")
 
     def set_live(self, on: bool) -> dict:
         with self.lock:
@@ -415,12 +421,19 @@ class Trader:
     def _loop(self):
         # Monitor state every second. Historical candles are fetched only at the
         # configured poll interval; never hammer the historical REST endpoint.
-        while self.running:
+        while True:
+            with self.lock:
+                # Keep running while a position is open, even after Stop: Stop is not Square Off.
+                # A manual_intervention halt means "send no more orders", so the loop ends then too.
+                keep = (self.running or bool(self.position)) and not self.manual_intervention
+                if not keep:
+                    self.thread = None
+                    break
             try:
                 interval = max(1, int(self.settings["poll_seconds"]))
                 refresh = (not self.last_eval or
                            time.monotonic() - self._last_data_refresh >= interval)
-                self.tick(refresh_data=refresh)
+                self.tick(refresh_data=refresh, allow_entries=self.running)
                 if refresh:
                     self._last_data_refresh = time.monotonic()
                 self._maybe_reconcile()
@@ -495,64 +508,73 @@ class Trader:
         self.last_eval = ev
         return ev
 
-    def tick(self, refresh_data: bool = True):
+    def tick(self, refresh_data: bool = True, allow_entries: bool = True):
+        # Network calls (candles, quotes) run WITHOUT the engine lock so Square Off and
+        # the status endpoint are never stuck behind a slow broker request.
         with self.lock:
             self.reset_day_if_needed()
-            t = now_ist()
-            self.last_tick = t.strftime("%H:%M:%S")
-            s = self.settings
-            if self.kotak.logged_in:
-                self.start_market_feed()
-            ev = self.refresh_data() if refresh_data else self.last_eval
-            if not ev:
-                return
-            self.update_spot()
-            # Use the streaming underlying price for position display/P&L estimates.
-            if self.spot is not None:
-                ev = dict(ev)
-                ev["price"] = self.spot
-            new_candle = refresh_data and ev.get("time") != self.last_candle
-            self.last_candle = ev.get("time")
+            self.last_tick = now_ist().strftime("%H:%M:%S")
+        if self.kotak.logged_in:
+            self.start_market_feed()
+        ev = self.refresh_data() if refresh_data else self.last_eval
+        if not ev:
+            return
+        self.update_spot()
+        with self.lock:
+            self._tick_locked(ev, refresh_data, allow_entries)
 
-            if self.position:
-                self._mark_to_market(ev)
-                if t.time() >= hhmm(s["square_off_time"]):
-                    return self.exit_position("Time square-off")
-                if new_candle and ev.get("atr"):
-                    pos = self.position
-                    if stop_hit(pos, ev["high"], ev["low"]):
-                        return self.exit_position(f"Stop hit @ {pos['stop']:.2f}")
-                    if s["exit_on_di_reverse"] and (
-                        (pos["side"] == "CE" and not ev["bull_trend"]) or (pos["side"] == "PE" and ev["bull_trend"])):
-                        return self.exit_position("Opposite DI crossover")
-                    update_trailing_stop(pos, ev["high"], ev["low"], ev["atr"], s)
-                return
+    def _tick_locked(self, ev: dict, refresh_data: bool, allow_entries: bool = True):
+        t = now_ist()
+        s = self.settings
+        # Use the streaming underlying price for position display/P&L estimates.
+        if self.spot is not None:
+            ev = dict(ev)
+            ev["price"] = self.spot
+        new_candle = refresh_data and ev.get("time") != self.last_candle
+        self.last_candle = ev.get("time")
 
-            if not new_candle:
-                return
-            if not ev.get("signal"):
-                self.event(f"ADX no entry: {ev.get('reason') or 'strategy returned no signal'}")
-                return
-            if not self.market_open(t):
-                return self.event(f"{ev['signal']} signal ignored: market closed")
-            if not (hhmm(s["trade_start"]) <= t.time() <= hhmm(s["no_new_entry_after"])):
-                return self.event(f"{ev['signal']} signal ignored: outside entry window")
-            if self.day_trades >= int(s["max_trades_per_day"]):
-                self.halted_reason = "Max trades per day reached"
-                return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
+        if self.position:
+            if self.manual_intervention:
+                return  # a human must verify broker state; send no more orders
+            self._mark_to_market(ev)
+            if t.time() >= hhmm(s["square_off_time"]):
+                return self.exit_position("Time square-off")
+            if new_candle and ev.get("atr"):
+                pos = self.position
+                if stop_hit(pos, ev["high"], ev["low"]):
+                    return self.exit_position(f"Stop hit @ {pos['stop']:.2f}")
+                if s["exit_on_di_reverse"] and (
+                    (pos["side"] == "CE" and not ev["bull_trend"]) or (pos["side"] == "PE" and ev["bull_trend"])):
+                    return self.exit_position("Opposite DI crossover")
+                update_trailing_stop(pos, ev["high"], ev["low"], ev["atr"], s)
+                self._persist()  # trailing stop moved
+            return
 
-            block = self._entry_block_reason()
-            if block:
-                return self.event(f"{ev['signal']} signal ignored: {block}", "warn")
+        if not allow_entries or not new_candle:
+            return
+        if not ev.get("signal"):
+            self.event(f"ADX no entry: {ev.get('reason') or 'strategy returned no signal'}")
+            return
+        if not self.market_open(t):
+            return self.event(f"{ev['signal']} signal ignored: market closed")
+        if not (hhmm(s["trade_start"]) <= t.time() <= hhmm(s["no_new_entry_after"])):
+            return self.event(f"{ev['signal']} signal ignored: outside entry window")
+        if self.day_trades >= int(s["max_trades_per_day"]):
+            self.halted_reason = "Max trades per day reached"
+            return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
 
-            active_day_pnl = self.live_day_pnl if self.live else self.paper_day_pnl
-            self.day_pnl = active_day_pnl
+        block = self._entry_block_reason()
+        if block:
+            return self.event(f"{ev['signal']} signal ignored: {block}", "warn")
 
-            if active_day_pnl <= -abs(float(s["max_daily_loss"])):
-                self.halted_reason = "Max daily loss reached"
-                return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
+        active_day_pnl = self.live_day_pnl if self.live else self.paper_day_pnl
+        self.day_pnl = active_day_pnl
 
-            self.enter_position(ev)
+        if active_day_pnl <= -abs(float(s["max_daily_loss"])):
+            self.halted_reason = "Max daily loss reached"
+            return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
+
+        self.enter_position(ev)
 
     # ---------------- orders ----------------
 
@@ -869,8 +891,22 @@ class Trader:
                     self.event(f"EXIT quantity reduced {pos['qty']} -> {sellable}: {note}", "warn")
                     pos["qty"] = sellable
 
+            orig_qty = int(pos["qty"])
+            fills = []                      # [(qty, premium_or_None)] for every executed slice
             r, filled = {"avg_price": None, "ltp": None}, False
+
+            def fill_price(res):
+                px = res.get("avg_price")
+                if not live_pos and px is None:
+                    px = res.get("ltp")
+                if not live_pos and px is None:
+                    px = pos.get("ltp_premium")
+                return px
+
             for attempt in range(3):
+                if int(pos["qty"]) <= 0:
+                    filled = True
+                    break
                 try:  # limit at LTP-buffer; each retry widens the buffer (x2, x4)
                     r = self._execute(b, pos["symbol"], pos.get("token"), pos["qty"], "S", widen=2 ** attempt)
                 except Exception as e:  # noqa: BLE001  (order never accepted -> safe to retry)
@@ -878,35 +914,67 @@ class Trader:
                     time.sleep(1)
                     continue
                 if r["state"] == "filled":
+                    fills.append((int(pos["qty"]), fill_price(r)))
+                    pos["qty"] = 0
                     filled = True
                     break
+                if r["state"] == "partial":
+                    # Order is terminal with part filled. Book the filled slice, shrink the position
+                    # and retry ONLY the remainder; otherwise a later sell would oversell and go short.
+                    done_qty = int(r["filled_quantity"])
+                    fills.append((done_qty, fill_price(r)))
+                    pos["qty"] = int(pos["qty"]) - done_qty
+                    self.event(f"EXIT PARTIAL: sold {done_qty}, {pos['qty']} remaining - retrying remainder", "warn")
+                    self._persist()
+                    continue
                 if r["state"] == "dead":
                     self.event(f"Exit attempt {attempt + 1} {r['status']}: {r['reason']} - retrying", "error")
                     continue
                 break  # unknown/pending: never send a 2nd sell (avoids accidental short)
             if not filled:
+                remaining = int(pos["qty"])
                 if live_pos:
-                    message = "LIVE exit not confirmed - bot stopped. Verify and square off manually in Kotak Neo."
+                    message = (f"LIVE exit not confirmed ({remaining} of {orig_qty} still held) - bot stopped. "
+                               "Verify and square off manually in Kotak Neo.")
                 else:
                     message = "PAPER exit was not confirmed - bot stopped for safety."
+                if len(fills) and live_pos:
+                    # Realised P&L of the slices that DID fill still counts toward today's loss.
+                    self._book_partial(pos, fills, spot)
                 self._fatal(message)
                 return {"ok": False, "message": message}
 
-            # Live realised P&L must use the broker's actual exit average price.
-            exit_prem = r.get("avg_price")
-            if not live_pos and exit_prem is None:
-                exit_prem = r.get("ltp")
-            if not live_pos and exit_prem is None:
-                exit_prem = pos.get("ltp_premium")
+            # Live realised P&L must use the broker's actual exit average price(s).
+            if fills and all(px is not None for _, px in fills):
+                total = sum(q for q, _ in fills)
+                exit_prem = sum(q * px for q, px in fills) / total
+            else:
+                exit_prem = None
 
-            pnl_value = self._pnl(pos, exit_prem, spot)
+            pnl_pos = {**pos, "qty": orig_qty}
+            pnl_value = self._pnl(pnl_pos, exit_prem, spot)
             pnl = round(pnl_value, 2) if pnl_value is not None else None
+            if live_pos and pnl is None:
+                # Fail closed: an unknown loss must not silently reset the daily loss cap.
+                self.pnl_unknown = True
+                self.halted_reason = "Live P&L incomplete (broker fill price missing)"
 
-            trade = self._record_trade(pos, pos["qty"], exit_prem, pnl, spot, reason, live_pos)
-            pnl_text = f"{pnl:+.2f}" if pnl is not None else "unavailable (broker fill price missing)"
+            trade = self._record_trade(pos, orig_qty, exit_prem, pnl, spot, reason, live_pos)
+            pnl_text = f"{pnl:+.2f}" if pnl is not None else "unavailable (broker fill price missing) - entries blocked"
             self.event(f"EXIT {trade['mode']}: SELL {trade['symbol']} | {reason} | P&L {pnl_text}",
                        "warn" if live_pos else "info")
             return {"ok": True, "message": f"Exited: {reason}"}
+
+    def _book_partial(self, pos: dict, fills: list, spot):
+        """Count realised P&L of exit slices when the exit did not finish."""
+        entry = pos.get("entry_premium")
+        if entry is None or any(px is None for _, px in fills):
+            self.pnl_unknown = True
+            self.halted_reason = "Live P&L incomplete (partial exit without fill price)"
+            return
+        realised = sum((px - entry) * q for q, px in fills)
+        self.live_day_pnl += realised
+        self.day_pnl = self.live_day_pnl
 
     def _save_trade(self, trade: dict):
         os.makedirs("logs", exist_ok=True)
@@ -919,7 +987,20 @@ class Trader:
 
     # ---------------- status ----------------
     def status(self) -> dict:
-        with self.lock:
+        """Snapshot for the dashboard. If an order is in flight (lock held) serve the last snapshot."""
+        if not self.lock.acquire(timeout=1.0):
+            if self._status_cache is not None:
+                return {**self._status_cache, "busy": True}
+            self.lock.acquire()
+        try:
+            snap = self._build_status()
+            self._status_cache = snap
+            return snap
+        finally:
+            self.lock.release()
+
+    def _build_status(self) -> dict:
+        if True:
             return {
                 "running": self.running, "live": self.live, "execution_mode": "LIVE" if self.live else "PAPER",
                 "allow_live": config.ALLOW_LIVE,
