@@ -57,6 +57,7 @@ DEFAULT_SETTINGS = {
     # SEBI: market orders are NOT allowed for retail algo trading -> always LIMIT at LTP +/- buffer
     "limit_buffer_pct": 2.0,    # buy at LTP+2%, sell at LTP-2%; exit retries widen to 4% then 8%
     "paper_delta": 0.5,         # paper P&L estimate = underlying move * delta
+    "reconcile_every_sec": 60,  # LIVE: compare bot vs broker positions this often (read-only)
 }
 
 

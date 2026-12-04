@@ -9,7 +9,8 @@ import time
 from collections import deque
 
 import config
-from broker.kotak_neo import KotakNeo
+import engine.state as state_store
+from broker.kotak_neo import KotakNeo, net_positions
 from broker.paper import PaperBroker
 from data.market_data import closed_only, get_candles
 from strategy.adx_strategy import evaluate, stop_hit, update_trailing_stop
@@ -67,12 +68,22 @@ class Trader:
         self._last_data_refresh = 0.0
         self._premium_quote_ts = 0.0
 
+        # Safety state. Any of these blocks NEW entries; manual_intervention also
+        # stops the bot from sending any further orders until acknowledged.
+        self.manual_intervention = ""
+        self.entries_paused = ""
+        self.pnl_unknown = False
+        self.reconcile_status = {"status": "NOT_RUN", "detail": "", "at": None}
+        self._last_reconcile = 0.0
+        self._status_cache = None
+
         # Bounded in-memory profiling; no per-tick disk writes.
         self._profile_lock = threading.Lock()
         self._profile_samples = {
             "adx_refresh_ms": deque(maxlen=500),
             "execute_total_ms": deque(maxlen=500),
         }
+        self._restore_state()
 
     def _profile_record(self, name: str, started: float):
         duration_ms = (time.perf_counter() - started) * 1000.0
@@ -109,6 +120,211 @@ class Trader:
             }
         return result
 
+    # ---------------- durable state ----------------
+    def _snapshot(self) -> dict:
+        return {
+            "day": self.day.isoformat(),
+            "day_trades": self.day_trades,
+            "paper_day_pnl": self.paper_day_pnl,
+            "live_day_pnl": self.live_day_pnl,
+            "halted_reason": self.halted_reason,
+            "entries_paused": self.entries_paused,
+            "manual_intervention": self.manual_intervention,
+            "pnl_unknown": self.pnl_unknown,
+            "position": self.position,
+            "settings": self.settings,
+        }
+
+    def _persist(self):
+        """Save state atomically. Never raises: trading logic must not die on disk errors."""
+        try:
+            state_store.save(self._snapshot())
+        except Exception as exc:  # noqa: BLE001
+            log.error("State save failed: %s", exc)
+            try:
+                self.event(f"STATE SAVE FAILED: {exc} - restart recovery is NOT protected", "error")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _restore_state(self):
+        data = state_store.load()
+        if data is None:
+            return
+        if data.get("_corrupt"):
+            self.manual_intervention = (
+                "State file was unreadable and was quarantined. Verify open positions "
+                "in the Kotak app, then acknowledge before trading."
+            )
+            self.event(self.manual_intervention, "error")
+            return
+
+        same_day = data.get("day") == self.day.isoformat()
+        if same_day:
+            self.day_trades = int(data.get("day_trades") or 0)
+            self.paper_day_pnl = float(data.get("paper_day_pnl") or 0.0)
+            self.live_day_pnl = float(data.get("live_day_pnl") or 0.0)
+            self.day_pnl = self.paper_day_pnl
+            self.halted_reason = str(data.get("halted_reason") or "")
+            self.pnl_unknown = bool(data.get("pnl_unknown"))
+        # These flags survive restarts until a human acknowledges them.
+        self.entries_paused = str(data.get("entries_paused") or "")
+        self.manual_intervention = str(data.get("manual_intervention") or "")
+
+        saved = data.get("settings")
+        if isinstance(saved, dict):
+            for key, default in config.DEFAULT_SETTINGS.items():
+                if key not in saved:
+                    continue
+                value = saved[key]
+                if isinstance(default, bool):
+                    ok = isinstance(value, bool)
+                elif isinstance(default, int):
+                    ok = isinstance(value, int) and not isinstance(value, bool)
+                elif isinstance(default, float):
+                    ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+                    value = float(value) if ok else value
+                else:
+                    ok = isinstance(value, str)
+                if key == "underlying" and value not in config.UNDERLYINGS:
+                    ok = False
+                if ok:
+                    self.settings[key] = value
+
+        pos = data.get("position")
+        if isinstance(pos, dict) and pos.get("symbol") and int(pos.get("qty") or 0) > 0:
+            pos["restored"] = True
+            self.position = pos
+            self.event(
+                f"RESTORED open {pos.get('mode')} position {pos.get('symbol')} x{pos.get('qty')} "
+                f"from disk. Bot is STOPPED and DISARMED; log in, check reconciliation, then Start "
+                f"(stops and 15:15 square-off apply once started).",
+                "warn",
+            )
+            if not same_day and not self.entries_paused:
+                self.entries_paused = "Position from a previous day was restored - verify with broker"
+
+    # ---------------- broker reconciliation (read-only) ----------------
+    def reconcile(self, reason: str = "") -> dict:
+        """Compare the bot's position with the broker's position book. Never sends orders.
+
+        A mismatch or an unreadable broker state pauses NEW entries (when LIVE is
+        relevant) and raises an alert. It never auto-liquidates anything.
+        """
+        pos = self.position
+        local = {}
+        if pos and pos.get("mode") == "LIVE":
+            local[str(pos["symbol"]).upper()] = int(pos["qty"])
+        result = {"status": "OK", "detail": "", "at": now_ist().strftime("%H:%M:%S"), "reason": reason}
+
+        if not self.kotak.logged_in:
+            if local:
+                result.update(status="UNKNOWN", detail="LIVE position on file but Kotak is not logged in")
+            else:
+                result.update(status="SKIPPED", detail="Kotak not logged in")
+            return self._apply_reconcile(result)
+
+        try:
+            net = net_positions(self.kotak.positions())
+        except Exception as exc:  # noqa: BLE001
+            result.update(status="UNKNOWN", detail=f"Cannot read broker positions: {exc}")
+            return self._apply_reconcile(result)
+
+        prefixes = tuple(u.upper() for u in config.UNDERLYINGS)
+        broker = {sym: q for sym, q in net.items() if q != 0 and sym.startswith(prefixes)}
+        problems = []
+        for sym, qty in local.items():
+            if broker.get(sym, 0) != qty:
+                problems.append(f"{sym}: bot {qty} vs broker {broker.get(sym, 0)}")
+        for sym, qty in broker.items():
+            if sym not in local:
+                problems.append(f"{sym}: broker holds {qty} but the bot has no such position")
+        if problems:
+            result.update(status="MISMATCH", detail="; ".join(problems))
+        else:
+            result["detail"] = "Bot and broker positions agree"
+            if pos and pos.get("mode") == "LIVE":
+                pos["broker_verified"] = True
+        return self._apply_reconcile(result)
+
+    def _apply_reconcile(self, result: dict) -> dict:
+        with self.lock:
+            self.reconcile_status = result
+            self._last_reconcile = time.monotonic()
+            live_relevant = self.live or bool(self.position and self.position.get("mode") == "LIVE")
+            status = result["status"]
+            if status in ("MISMATCH", "UNKNOWN") and live_relevant:
+                self.entries_paused = f"RECONCILE {status}: {result['detail']}"
+                self.event(f"{self.entries_paused} - new entries paused", "error")
+            elif status in ("OK", "SKIPPED") and self.entries_paused.startswith("RECONCILE"):
+                self.entries_paused = ""
+                self.event("Reconcile OK - entries resumed")
+            self._persist()
+        return result
+
+    def _maybe_reconcile(self):
+        if not self.kotak.logged_in:
+            return
+        live_relevant = self.live or bool(self.position and self.position.get("mode") == "LIVE")
+        if not live_relevant:
+            return
+        every = max(15, int(self.settings.get("reconcile_every_sec", 60)))
+        if time.monotonic() - self._last_reconcile >= every:
+            self.reconcile("periodic")
+
+    def _live_exit_qty(self, pos: dict):
+        """Quantity that may safely be sold. Prevents selling a position that is already gone.
+
+        Only trusts the broker's book once it has matched this position before
+        (broker_verified), so a symbol-format difference can never block an exit.
+        """
+        qty = int(pos["qty"])
+        if not pos.get("broker_verified"):
+            return qty, ""
+        try:
+            net = net_positions(self.kotak.positions())
+        except Exception as exc:  # noqa: BLE001
+            return qty, f"broker position check unavailable ({exc}); using the bot's quantity"
+        have = net.get(str(pos["symbol"]).upper(), 0)
+        if have <= 0:
+            return 0, "no long position at the broker"
+        if have < qty:
+            return have, f"broker holds only {have}"
+        return qty, ""
+
+    def _entry_block_reason(self) -> str:
+        if self.manual_intervention:
+            return f"manual intervention required: {self.manual_intervention}"
+        if self.entries_paused:
+            return f"entries paused: {self.entries_paused}"
+        if self.pnl_unknown:
+            return "today's live P&L is incomplete (a fill price was missing) - entries blocked until tomorrow or acknowledged"
+        return ""
+
+    def _fatal(self, message: str):
+        """Stop trading and require a human to verify broker state."""
+        self.running = False
+        self.manual_intervention = message
+        self.event(message, "error")
+        self._persist()
+
+    def ack_halt(self, clear_position: bool = False) -> dict:
+        """Human confirms broker state was checked. Never sends an order."""
+        with self.lock:
+            if clear_position and self.position:
+                sym = self.position.get("symbol")
+                self.position = None
+                self.event(f"Local record of {sym} CLEARED by operator (no order sent)", "warn")
+            self.manual_intervention = ""
+            self.entries_paused = ""
+            self.pnl_unknown = False
+            self.event("Halt acknowledged by operator", "warn")
+            self._persist()
+            return {"ok": True, "message": "Acknowledged. Start the bot when ready."}
+
+    def after_login(self) -> dict:
+        self.start_market_feed()
+        return self.reconcile("login")
+
     # ---------------- helpers ----------------
     def event(self, msg: str, level: str = "info"):
         t = now_ist().strftime("%H:%M:%S")
@@ -130,16 +346,21 @@ class Trader:
             self.live_day_pnl = 0.0
             self.day_pnl = 0.0
             self.halted_reason = ""
+            self.pnl_unknown = False
             self.event("New trading day: counters reset")
+            self._persist()
     # ---------------- controls ----------------
-    def start(self):
+    def start(self) -> dict:
         with self.lock:
+            if self.manual_intervention:
+                return {"ok": False, "message": f"Cannot start: {self.manual_intervention}"}
             if self.running:
-                return
+                return {"ok": True, "message": "Already running"}
             self.running = True
             self.thread = threading.Thread(target=self._loop, daemon=True)
             self.thread.start()
             self.event(f"Bot STARTED in {'LIVE' if self.live else 'PAPER'} mode")
+            return {"ok": True, "message": "Bot started"}
 
     def stop(self):
         with self.lock:
@@ -154,7 +375,12 @@ class Trader:
                 if not self.kotak.logged_in:
                     return {"ok": False, "message": "Login to Kotak Neo first"}
                 if self.position:
-                    return {"ok": False, "message": "Close the paper position before switching to LIVE"}
+                    return {"ok": False, "message": "Close the open position before switching to LIVE"}
+                if self.manual_intervention or self.entries_paused or self.pnl_unknown:
+                    return {"ok": False, "message": f"Acknowledge the halt first: {self._entry_block_reason()}"}
+                rec = self.reconcile("arming LIVE")
+                if rec["status"] != "OK":
+                    return {"ok": False, "message": f"Cannot arm LIVE: reconcile {rec['status']}: {rec['detail']}"}
             elif self.position and self.live:
                 return {"ok": False, "message": "Square off the LIVE position before switching to paper"}
             self.live = on
@@ -183,6 +409,7 @@ class Trader:
             if self.kotak.logged_in:
                 self.start_market_feed()
             self.event("Settings updated")
+            self._persist()
 
     # ---------------- main loop ----------------
     def _loop(self):
@@ -196,6 +423,7 @@ class Trader:
                 self.tick(refresh_data=refresh)
                 if refresh:
                     self._last_data_refresh = time.monotonic()
+                self._maybe_reconcile()
                 self.last_error = ""
             except Exception as e:  # noqa: BLE001
                 self.last_error = str(e)
@@ -312,6 +540,10 @@ class Trader:
             if self.day_trades >= int(s["max_trades_per_day"]):
                 self.halted_reason = "Max trades per day reached"
                 return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
+
+            block = self._entry_block_reason()
+            if block:
+                return self.event(f"{ev['signal']} signal ignored: {block}", "warn")
 
             active_day_pnl = self.live_day_pnl if self.live else self.paper_day_pnl
             self.day_pnl = active_day_pnl
@@ -470,6 +702,13 @@ class Trader:
 
         requested_qty = int(s["lots"]) * lot_size
 
+        if self.live:
+            rec = self.reconcile("pre-entry")
+            if rec["status"] != "OK":
+                return self.event(
+                    f"LIVE entry blocked: reconcile {rec['status']}: {rec['detail']}", "error"
+                )
+
         b = self.broker()
         try:
             r = self._execute(
@@ -488,13 +727,11 @@ class Trader:
             )
 
         if state not in ("filled", "partial"):
-            self.running = False
-            return self.event(
+            return self._fatal(
                 f"ENTRY STATUS UNRESOLVED: order {r.get('order_no')} "
                 f"status={r.get('status')}. BOT STOPPED. "
                 f"Verify the order and actual filled quantity in Kotak "
-                f"before restarting.",
-                "error",
+                f"before restarting."
             )
 
         try:
@@ -503,27 +740,21 @@ class Trader:
             filled_qty = 0
 
         if filled_qty <= 0 or filled_qty > requested_qty:
-            self.running = False
-            return self.event(
+            return self._fatal(
                 f"INVALID ENTRY FILL QUANTITY for order "
-                f"{r.get('order_no')}. BOT STOPPED. Verify broker order.",
-                "error",
+                f"{r.get('order_no')}. BOT STOPPED. Verify broker order."
             )
 
         if state == "filled" and filled_qty != requested_qty:
-            self.running = False
-            return self.event(
+            return self._fatal(
                 f"ENTRY FILL MISMATCH for order {r.get('order_no')}. "
-                f"BOT STOPPED. Verify broker order.",
-                "error",
+                f"BOT STOPPED. Verify broker order."
             )
 
         if state == "partial" and filled_qty >= requested_qty:
-            self.running = False
-            return self.event(
+            return self._fatal(
                 f"INVALID PARTIAL FILL for order {r.get('order_no')}. "
-                f"BOT STOPPED. Verify broker order.",
-                "error",
+                f"BOT STOPPED. Verify broker order."
             )
 
         premium = r.get("avg_price")
@@ -550,6 +781,7 @@ class Trader:
         }
 
         self.day_trades += 1
+        self._persist()
 
         fill_label = "PARTIAL FILL" if state == "partial" else "FULL FILL"
 
@@ -588,6 +820,31 @@ class Trader:
         direction = 1 if pos["side"] == "CE" else -1
         return (exit_underlying - pos["entry_underlying"]) * direction * float(self.settings["paper_delta"]) * pos["qty"]
 
+    def _record_trade(self, pos: dict, qty: int, exit_prem, pnl, spot, reason: str, live_pos: bool) -> dict:
+        """Book a closed trade into history, daily P&L and the CSV log."""
+        trade = {
+            "mode": pos["mode"], "side": pos["side"], "symbol": pos["symbol"], "qty": qty,
+            "entry_time": pos["entry_time"], "entry_underlying": pos["entry_underlying"],
+            "entry_premium": pos["entry_premium"],
+            "exit_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "exit_underlying": spot,
+            "exit_premium": exit_prem, "pnl": pnl, "reason": reason,
+        }
+        self.trades.insert(0, trade)
+        if live_pos:
+            self.live_trades.insert(0, trade)
+            if pnl is not None:
+                self.live_day_pnl += pnl
+            self.day_pnl = self.live_day_pnl
+        else:
+            self.paper_trades.insert(0, trade)
+            if pnl is not None:
+                self.paper_day_pnl += pnl
+            self.day_pnl = self.paper_day_pnl
+        self.position = None
+        self._save_trade(trade)
+        self._persist()
+        return trade
+
     def exit_position(self, reason: str) -> dict:
         with self.lock:
             pos = self.position
@@ -595,6 +852,23 @@ class Trader:
                 return {"ok": False, "message": "No open position"}
             live_pos = pos["mode"] == "LIVE"
             b = self.kotak if live_pos else self.paper
+            spot = self.last_eval.get("price", pos["ltp_underlying"])
+
+            if live_pos:
+                sellable, note = self._live_exit_qty(pos)
+                if sellable <= 0:
+                    # The broker no longer holds this position. Selling would open a SHORT.
+                    self.entries_paused = f"RECONCILE MISMATCH: {pos['symbol']} not found at broker ({note})"
+                    self.event(
+                        f"EXIT SKIPPED for {pos['symbol']}: {note}. No order sent; "
+                        f"position record closed. Check the Kotak app.", "error")
+                    self._record_trade(pos, int(pos["qty"]), None, None, spot,
+                                       f"{reason} (position not found at broker - closed externally?)", live_pos)
+                    return {"ok": True, "message": "Position was already closed at the broker; no order sent"}
+                if sellable < int(pos["qty"]):
+                    self.event(f"EXIT quantity reduced {pos['qty']} -> {sellable}: {note}", "warn")
+                    pos["qty"] = sellable
+
             r, filled = {"avg_price": None, "ltp": None}, False
             for attempt in range(3):
                 try:  # limit at LTP-buffer; each retry widens the buffer (x2, x4)
@@ -611,15 +885,12 @@ class Trader:
                     continue
                 break  # unknown/pending: never send a 2nd sell (avoids accidental short)
             if not filled:
-                self.running = False
                 if live_pos:
                     message = "LIVE exit not confirmed - bot stopped. Verify and square off manually in Kotak Neo."
                 else:
                     message = "PAPER exit was not confirmed - bot stopped for safety."
-                self.event(message, "error")
+                self._fatal(message)
                 return {"ok": False, "message": message}
-
-            spot = self.last_eval.get("price", pos["ltp_underlying"])
 
             # Live realised P&L must use the broker's actual exit average price.
             exit_prem = r.get("avg_price")
@@ -631,24 +902,7 @@ class Trader:
             pnl_value = self._pnl(pos, exit_prem, spot)
             pnl = round(pnl_value, 2) if pnl_value is not None else None
 
-            trade = {**{k: pos[k] for k in ("mode", "side", "symbol", "qty", "entry_time", "entry_underlying", "entry_premium")},
-                     "exit_time": now_ist().strftime("%Y-%m-%d %H:%M:%S"), "exit_underlying": spot,
-                     "exit_premium": exit_prem, "pnl": pnl, "reason": reason}
-            self.trades.insert(0, trade)
-
-            if live_pos:
-                self.live_trades.insert(0, trade)
-                if pnl is not None:
-                    self.live_day_pnl += pnl
-                self.day_pnl = self.live_day_pnl
-            else:
-                self.paper_trades.insert(0, trade)
-                if pnl is not None:
-                    self.paper_day_pnl += pnl
-                self.day_pnl = self.paper_day_pnl
-
-            self.position = None
-            self._save_trade(trade)
+            trade = self._record_trade(pos, pos["qty"], exit_prem, pnl, spot, reason, live_pos)
             pnl_text = f"{pnl:+.2f}" if pnl is not None else "unavailable (broker fill price missing)"
             self.event(f"EXIT {trade['mode']}: SELL {trade['symbol']} | {reason} | P&L {pnl_text}",
                        "warn" if live_pos else "info")
@@ -679,6 +933,8 @@ class Trader:
                 "live_day_pnl": round(self.live_day_pnl, 2),
                 "combined_day_pnl": round(self.paper_day_pnl + self.live_day_pnl, 2),
                 "halted_reason": self.halted_reason,
+                "entries_paused": self.entries_paused, "manual_intervention": self.manual_intervention,
+                "pnl_unknown": self.pnl_unknown, "reconcile": self.reconcile_status,
                 "last_error": self.last_error, "last_tick": self.last_tick,
                 "market_open": self.market_open(now_ist()), "data_source": self.data_source,
                 "data_note": self.data_note, "spot": self.spot, "spot_time": self.spot_time,

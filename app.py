@@ -47,8 +47,7 @@ def refresh():
 
 @app.post("/api/start")
 def start():
-    trader.start()
-    return {"ok": True, "message": "Bot started"}
+    return trader.start()
 
 
 @app.post("/api/stop")
@@ -70,7 +69,8 @@ def settings(body: dict = Body(...)):
 def login(body: dict = Body(default={})):
     result = trader.kotak.login(str(body.get("totp", "")).strip())
     if result.get("ok"):
-        trader.start_market_feed()
+        rec = trader.after_login()
+        result = {**result, "reconcile": rec, "message": f"{result.get('message', '')} | Reconcile: {rec['status']} {rec['detail']}".strip()}
     return result
 
 
@@ -101,6 +101,19 @@ def live(request: Request, body: dict = Body(...)):
     if enable and body.get("confirm") != "LIVE":
         return {"ok": False, "message": "Type LIVE to confirm"}
     return trader.set_live(enable)
+
+
+@app.post("/api/reconcile")
+def reconcile():
+    return {"ok": True, **trader.reconcile("manual")}
+
+
+@app.post("/api/ack_halt")
+def ack_halt(body: dict = Body(default={})):
+    """Operator confirms broker state was checked. Body: {"confirm": "ACK", "clear_position": false}."""
+    if body.get("confirm") != "ACK":
+        return {"ok": False, "message": "Type ACK to confirm you verified positions in the Kotak app"}
+    return trader.ack_halt(clear_position=bool(body.get("clear_position")))
 
 
 @app.post("/api/squareoff")

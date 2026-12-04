@@ -55,6 +55,45 @@ def _rows(resp):
     return []
 
 
+class PositionParseError(RuntimeError):
+    """Kotak positions response could not be understood (fail closed, never guess)."""
+
+
+def _int_or_none(v):
+    try:
+        return int(float(v)) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def net_positions(rows, intraday_only: bool = True) -> dict:
+    """Map {TRADING_SYMBOL_UPPER: net_qty} from Kotak position rows (buy - sell).
+
+    Field names follow the Kotak Neo position book (trdSym, flBuyQty, flSellQty,
+    cfBuyQty, cfSellQty, prod). They are NOT verified against a live account:
+    if a row cannot be understood this raises PositionParseError so callers
+    treat broker state as UNKNOWN instead of guessing.
+    """
+    out = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            raise PositionParseError(f"Unexpected position row type: {type(row).__name__}")
+        sym = _first(row, "trdSym", "pTrdSymbol", "trading_symbol", "sym")
+        if not sym:
+            raise PositionParseError(f"Position row without a symbol: {str(row)[:200]}")
+        prod = str(_first(row, "prod", "product", default="")).strip().upper()
+        if intraday_only and prod and prod not in ("MIS", "INTRADAY"):
+            continue
+        buys = [_int_or_none(row.get(k)) for k in ("flBuyQty", "cfBuyQty", "buyQty")]
+        sells = [_int_or_none(row.get(k)) for k in ("flSellQty", "cfSellQty", "sellQty")]
+        if all(v is None for v in buys + sells):
+            raise PositionParseError(f"Position row without quantity fields: {str(row)[:200]}")
+        net = sum(v or 0 for v in buys) - sum(v or 0 for v in sells)
+        key = str(sym).strip().upper()
+        out[key] = out.get(key, 0) + net
+    return out
+
+
 class KotakNeo:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -401,6 +440,34 @@ class KotakNeo:
         except Exception as e:  # noqa: BLE001
             log.warning("LTP error: %s", e)
         return None
+
+
+    # ---------- read-only account views ----------
+    @staticmethod
+    def _empty_ok(exc: Exception) -> bool:
+        """Kotak answers an empty book with an error-shaped response."""
+        text = str(exc).lower()
+        return "no data" in text or "no record" in text or "no position" in text
+
+    def positions(self) -> list:
+        """Raw position-book rows (read-only). Empty list when there are none."""
+        self._need()
+        try:
+            return _rows(self.client.positions())
+        except RuntimeError as exc:
+            if self._empty_ok(exc):
+                return []
+            raise
+
+    def orders(self) -> list:
+        """Raw order-book rows (read-only). Empty list when there are none."""
+        self._need()
+        try:
+            return _rows(self.client.order_report())
+        except RuntimeError as exc:
+            if self._empty_ok(exc):
+                return []
+            raise
 
     # ---------- orders ----------
     def place(self, trading_symbol: str, qty: int, side: str, price: float | None = None, tag="vmadx2") -> dict:
