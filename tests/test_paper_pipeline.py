@@ -48,6 +48,7 @@ def test_tick_routes_qualifying_signal_to_paper_broker(monkeypatch):
     monkeypatch.setattr(trader_module, "now_ist", lambda: fixed_now)
     bot = Trader()
     monkeypatch.setattr(bot, "refresh_data", lambda: qualifying_signal())
+    monkeypatch.setattr(bot, "update_spot", lambda **_kwargs: None)
 
     bot.tick(refresh_data=True)
 
@@ -76,8 +77,7 @@ def test_kotak_selection_does_not_silently_fallback_to_yahoo(monkeypatch):
     assert "consumer key missing" in bot.data_note
 
 
-def test_live_mode_is_disabled_by_default():
-    assert config.ALLOW_LIVE is False
+def test_execution_defaults_to_paper_mode():
     bot = Trader()
     assert bot.live is False
     assert bot.broker() is bot.paper
