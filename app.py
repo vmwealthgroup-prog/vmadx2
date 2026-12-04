@@ -158,10 +158,22 @@ def test_kotak():
         return {"ok": False, "message": f"Kotak live quote failed (check consumer key): {e}"}
     try:
         df = trader.kotak.candles(und, trader.settings["timeframe"])
+        if df.empty:
+            raise RuntimeError("Kotak returned an empty candle set")
         c = f"{len(df)} candles, last {str(df.index[-1])[:16]}"
+        trader.data_source, trader.data_note = "KOTAK", ""
+        candles_ok = True
     except Exception as e:  # noqa: BLE001
-        c = f"candles failed: {str(e)[:150]}"
-    return {"ok": True, "message": f"Kotak OK: {und['kotak']} LTP {spot:,.2f} | {c}"}
+        c = f"candles failed: {str(e)[:200]}"
+        trader.data_source = "KOTAK ERROR"
+        trader.data_note = c
+        candles_ok = False
+    return {
+        "ok": candles_ok,
+        "spot_ok": True,
+        "candles_ok": candles_ok,
+        "message": f"Kotak live quote OK: {und['kotak']} LTP {spot:,.2f} | {c}",
+    }
 
 
 @app.get("/api/kotak/positions")
