@@ -1,12 +1,17 @@
 """VM ADX2 - Kotak Neo ADX auto-trading dashboard.  Run:  python app.py"""
+import hmac
 import logging
 import os
+import secrets
+import sys
+from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import Body, FastAPI, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 import config
+from engine.redact import RedactFilter
 from engine.trader import Trader
 
 os.makedirs("logs", exist_ok=True)
@@ -15,14 +20,55 @@ logging.basicConfig(
     handlers=[logging.FileHandler("logs/bot.log", encoding="utf-8"), logging.StreamHandler()],
 )
 
+# Never write the MPIN / TOTP secret / consumer key / session tokens to bot.log or the console.
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(RedactFilter(lambda: [config.KOTAK.get(k, "") for k in ("mpin", "totp_secret", "consumer_key")]))
+
 app = FastAPI(title="VM ADX2")
 trader = Trader()
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
+# Per-process secret. The dashboard page embeds it and sends it on every state-changing request, so
+# another website or local program cannot place/stop/square-off by POSTing to localhost.
+API_TOKEN = os.environ.get("VMADX_API_TOKEN") or secrets.token_urlsafe(32)
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 
-@app.get("/")
+
+def _hostname(value: str) -> str:
+    value = (value or "").strip().lower()
+    if value.startswith("["):
+        return value[1:value.find("]")] if "]" in value else value
+    return value.split(":")[0]
+
+
+def _deny(message: str):
+    return JSONResponse({"ok": False, "message": message}, status_code=403)
+
+
+@app.middleware("http")
+async def request_guard(request: Request, call_next):
+    # 1) Host header must be one we serve (defeats DNS rebinding).
+    if _hostname(request.headers.get("host", "")) not in config.ALLOWED_HOSTS:
+        return _deny("Host not allowed")
+    if request.method not in _SAFE_METHODS:
+        # 2) Cross-site requests are refused outright.
+        origin = request.headers.get("origin")
+        if origin and origin != "null" and (urlparse(origin).hostname or "").lower() not in config.ALLOWED_HOSTS:
+            return _deny("Cross-origin request blocked")
+        if request.headers.get("sec-fetch-site") == "cross-site" or origin == "null":
+            return _deny("Cross-site request blocked")
+        # 3) Per-process token (CSRF).
+        if not hmac.compare_digest(request.headers.get("x-vmadx-token", ""), API_TOKEN):
+            return _deny("Missing or invalid API token - reload the dashboard page")
+    return await call_next(request)
+
+
+@app.get("/", response_class=HTMLResponse)
 def index():
-    return FileResponse(os.path.join(STATIC, "index.html"))
+    with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    html = html.replace("<head>", f'<head><meta name="vmadx-token" content="{API_TOKEN}">', 1)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/status")
@@ -47,8 +93,7 @@ def refresh():
 
 @app.post("/api/start")
 def start():
-    trader.start()
-    return {"ok": True, "message": "Bot started"}
+    return trader.start()
 
 
 @app.post("/api/stop")
@@ -70,7 +115,8 @@ def settings(body: dict = Body(...)):
 def login(body: dict = Body(default={})):
     result = trader.kotak.login(str(body.get("totp", "")).strip())
     if result.get("ok"):
-        trader.start_market_feed()
+        rec = trader.after_login()
+        result = {**result, "reconcile": rec, "message": f"{result.get('message', '')} | Reconcile: {rec['status']} {rec['detail']}".strip()}
     return result
 
 
@@ -101,6 +147,19 @@ def live(request: Request, body: dict = Body(...)):
     if enable and body.get("confirm") != "LIVE":
         return {"ok": False, "message": "Type LIVE to confirm"}
     return trader.set_live(enable)
+
+
+@app.post("/api/reconcile")
+def reconcile():
+    return {"ok": True, **trader.reconcile("manual")}
+
+
+@app.post("/api/ack_halt")
+def ack_halt(body: dict = Body(default={})):
+    """Operator confirms broker state was checked. Body: {"confirm": "ACK", "clear_position": false}."""
+    if body.get("confirm") != "ACK":
+        return {"ok": False, "message": "Type ACK to confirm you verified positions in the Kotak app"}
+    return trader.ack_halt(clear_position=bool(body.get("clear_position")))
 
 
 @app.post("/api/squareoff")
@@ -193,5 +252,8 @@ def kotak_orders():
 
 
 if __name__ == "__main__":
+    if config.HOST not in config.LOOPBACK_HOSTS and os.environ.get("ALLOW_NON_LOOPBACK", "").lower() != "true":
+        sys.exit(f"Refusing to bind the trading dashboard to {config.HOST}: it controls a brokerage account. "
+                 "Use HOST=127.0.0.1, or set ALLOW_NON_LOOPBACK=true and put your own authenticated proxy in front.")
     print(f"\n  VM ADX2 dashboard -> http://{config.HOST}:{config.PORT}\n")
     uvicorn.run(app, host=config.HOST, port=config.PORT, log_level="warning")
