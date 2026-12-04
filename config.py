@@ -60,7 +60,11 @@ DEFAULT_SETTINGS = {
     "lots": 1,
     "lot_size": 65,             # verified against Kotak scrip data when live
     "strike_offset": 0,         # 0 = ATM, -1 = 1 strike ITM, +1 = 1 strike OTM
-    "expiry": "",               # blank = nearest; or DDMMMYYYY e.g. 25NOV2026
+    "expiry": "",               # blank = nearest allowed expiry; or DDMMMYYYY e.g. 25NOV2026
+    "min_days_to_expiry": 1,    # pick the nearest expiry at least this many days away (1 = skip expiry-day 0DTE)
+    "risk_per_trade_rs": 0.0,   # 0 = fixed 'lots'; >0 = size lots so a stop-out costs about this many rupees
+    "max_lots": 5,              # hard cap on lots per trade (fixed or risk-sized)
+    "max_premium_outlay_rs": 0.0,  # 0 = off; else cap premium x lot size x lots to this amount
     "max_trades_per_day": 3,
     "max_daily_loss": 3000.0,   # rupees; bot stops new entries after this
     "trade_start": "09:30",

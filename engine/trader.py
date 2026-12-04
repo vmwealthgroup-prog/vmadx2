@@ -12,7 +12,8 @@ import pandas as pd
 
 import config
 import engine.state as state_store
-from broker.kotak_neo import KotakNeo, net_positions
+from broker.kotak_neo import ExpiryRuleError, KotakNeo, net_positions
+from engine.sizing import compute_lots
 from broker.paper import PaperBroker
 from data.market_data import MINUTES, closed_only, get_candles
 from strategy.adx_strategy import evaluate, get_gap_aware_exit_price, stop_hit, update_trailing_stop
@@ -771,16 +772,25 @@ class Trader:
         side = ev["signal"]
         strike = self._strike(ev["price"], side)
         lot_size = int(s["lot_size"])
-        symbol, token = f"{s['underlying']} {strike} {side}", None
+        symbol, token, premium = f"{s['underlying']} {strike} {side}", None, None
 
         if self.kotak.logged_in:
             try:
                 opt = self.kotak.find_option(
-                    s["underlying"], strike, side, s["expiry"]
+                    s["underlying"], strike, side, s["expiry"],
+                    min_days=int(s.get("min_days_to_expiry", 1)),
                 )
                 symbol, token = opt["trading_symbol"], opt["token"]
                 if opt["lot_size"] > 0:
                     lot_size = opt["lot_size"]
+                if token:
+                    try:
+                        premium = self.kotak.ltp(token)
+                    except Exception:  # noqa: BLE001
+                        premium = None
+            except ExpiryRuleError as e:
+                # An expiry the rules forbid (0DTE) or cannot be determined: skip in paper AND live.
+                return self.event(f"Entry skipped ({side}): {e}", "warn")
             except Exception as e:
                 if self.live:
                     return self.event(
@@ -791,7 +801,18 @@ class Trader:
                     f"Option lookup failed (paper continues): {e}", "warn"
                 )
 
-        requested_qty = int(s["lots"]) * lot_size
+        init_stop = ev["low"] if side == "CE" else ev["high"]
+        lots, size_note = compute_lots(
+            lots=int(s["lots"]), lot_size=lot_size,
+            risk_per_trade_rs=float(s.get("risk_per_trade_rs", 0.0)), max_lots=int(s.get("max_lots", 5)),
+            spot=ev["price"], stop=init_stop, delta=float(s["paper_delta"]), premium=premium,
+            max_premium_outlay_rs=float(s.get("max_premium_outlay_rs", 0.0)), require_premium=self.live,
+        )
+        if lots < 1:
+            return self.event(f"Entry skipped ({side}): {size_note}", "warn")
+        if size_note:
+            self.event(f"Sizing: {size_note}")
+        requested_qty = lots * lot_size
 
         if self.live:
             rec = self.reconcile("pre-entry")
