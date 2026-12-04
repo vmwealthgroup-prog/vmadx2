@@ -234,21 +234,70 @@ class KotakNeo:
         kint, days = self.KOTAK_INTERVAL.get(interval, ("5min", 20))
         today = dt.date.today()
         frm, to = (today - dt.timedelta(days=days)).isoformat(), today.isoformat()
-        cands = [self._sym_cache[und["kotak"]]] if und["kotak"] in self._sym_cache else \
-            [f"nse_cm|{t}" for t in und.get("ktok", [])] + [f"nse_cm|{und['kotak']}"]
+        cached = self._sym_cache.get(und["kotak"])
+        candidates = [f"nse_cm|{token}" for token in und.get("ktok", [])]
+        candidates.append(f"nse_cm|{und['kotak']}")
+        # Try the cached symbol first, but retain alternatives in case the
+        # broker's instrument master or cached mapping has changed.
+        cands = ([cached] if cached else []) + [s for s in candidates if s != cached]
         last = None
+
         for sym in cands:
-            resp = self.data_client().historical_data(neosymbol=sym, interval=kint, from_date=frm, to_date=to)
-            rows = (resp.get("data") or {}).get("candles") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else None
-            if rows:
-                df = pd.DataFrame([r[:5] for r in rows], columns=["t", "open", "high", "low", "close"])
-                df.index = pd.to_datetime(df.pop("t"), utc=True).dt.tz_convert("Asia/Kolkata")
-                df = df.astype(float).sort_index()
+            try:
+                resp = self.data_client().historical_data(
+                    neosymbol=sym, interval=kint, from_date=frm, to_date=to
+                )
+                if not isinstance(resp, dict):
+                    raise RuntimeError(f"Unexpected historical-data response: {type(resp).__name__}")
+
+                status = str(_first(resp, "status", "stat", default="")).strip().lower()
+                if status in ("error", "failed", "failure", "not_ok"):
+                    fault = resp.get("fault") if isinstance(resp.get("fault"), dict) else {}
+                    detail = _first(fault, "message", "code", default=None) or _first(
+                        resp, "message", "emsg", "error", default="unsuccessful response"
+                    )
+                    raise RuntimeError(f"Kotak API {status}: {detail}")
+
+                data = resp.get("data")
+                rows = data.get("candles") if isinstance(data, dict) else None
+                if not isinstance(rows, list) or not rows:
+                    last = resp
+                    continue
+
+                parsed = [
+                    row[:5] for row in rows
+                    if isinstance(row, (list, tuple)) and len(row) >= 5
+                ]
+                if not parsed:
+                    last = {"message": "Historical response contained no valid OHLC rows"}
+                    continue
+
+                df = pd.DataFrame(
+                    parsed, columns=["t", "open", "high", "low", "close"]
+                )
+                timestamps = pd.to_datetime(df.pop("t"), utc=True, errors="coerce")
+                df.index = timestamps.dt.tz_convert("Asia/Kolkata")
+                df = df.apply(pd.to_numeric, errors="coerce")
+                df = df[~df.index.isna()].dropna().sort_index()
                 df = df[~df.index.duplicated(keep="last")]
+
+                if df.empty:
+                    last = {"message": "Kotak returned no valid numeric OHLC candles"}
+                    continue
+                if (df["high"] < df["low"]).any() or (df[["open", "high", "low", "close"]] <= 0).any().any():
+                    raise RuntimeError("Kotak returned invalid OHLC prices")
+
                 self._sym_cache[und["kotak"]] = sym
                 return df
-            last = resp
-        raise RuntimeError(f"Kotak candles failed for {und['kotak']}: {str(last)[:250]}")
+
+            except Exception as exc:  # noqa: BLE001
+                last = str(exc)
+                log.warning("Kotak historical candles failed for %s: %s", sym, exc)
+
+        raise RuntimeError(
+            f"Kotak candles failed for {und['kotak']} ({kint}, {frm} to {to}): "
+            f"{str(last)[:300]}"
+        )
 
     # ---------- auth ----------
     def login(self, totp: str = "") -> dict:
