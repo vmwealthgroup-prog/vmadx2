@@ -30,6 +30,19 @@ UNDERLYINGS = {
     "FINNIFTY": {"yf": "NIFTY_FIN_SERVICE.NS", "kotak": "Nifty Fin Service", "ktok": ["26037"], "step": 50, "lot": 60},
 }
 
+# Cost assumptions for the BACKTEST PROXY only (never used for live trading).
+# STT on options sell premium is 0.15% from 1 Apr 2026 (NSE circular 31 Mar 2026).
+# The other rates are approximate and UNVERIFIED: check your Kotak plan / NSE schedule before trusting results.
+COSTS = {
+    "as_of": "2026-12-04",
+    "brokerage_per_order": 20.0,   # rupees flat per order (verify with your Kotak plan)
+    "stt_sell_pct": 0.15,          # % of sell premium value
+    "exchange_txn_pct": 0.03503,   # % of premium value, both sides (unverified)
+    "sebi_pct": 0.0001,            # % of premium value, both sides (unverified)
+    "stamp_buy_pct": 0.003,        # % of buy premium value (unverified)
+    "gst_pct": 18.0,               # % on brokerage + exchange + sebi
+}
+
 DEFAULT_SETTINGS = {
     "underlying": "NIFTY",
     "timeframe": "5m",          # 1m, 5m, 15m, 30m, 60m

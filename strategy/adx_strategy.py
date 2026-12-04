@@ -167,11 +167,14 @@ def compute_indicators(
     return out
 
 
-def evaluate(df: pd.DataFrame, settings: dict) -> dict:
+def evaluate(df: pd.DataFrame, settings: dict, indicators: pd.DataFrame | None = None) -> dict:
     """
     Evaluate the last CLOSED candle and return a CE / PE signal.
 
-    The caller must pass only completed candles.
+    The caller must pass only completed candles. `indicators` may be a precomputed
+    compute_indicators() frame whose LAST row is the candle to evaluate (the indicators
+    are causal, so a prefix of a full-history frame gives identical results; used by the
+    backtest to avoid recomputing everything on every candle).
     """
     di_length = int(settings.get("di_length", 14))
     adx_length = int(settings.get("adx_length", 14))
@@ -182,12 +185,13 @@ def evaluate(df: pd.DataFrame, settings: dict) -> dict:
     adx_threshold = float(settings.get("adx_threshold", 20))
     adx_exit_zone = float(settings.get("adx_exit_zone", 35))
 
-    indicators = compute_indicators(
-        df,
-        di_length=di_length,
-        adx_length=adx_length,
-        atr_length=atr_length,
-    )
+    if indicators is None:
+        indicators = compute_indicators(
+            df,
+            di_length=di_length,
+            adx_length=adx_length,
+            atr_length=atr_length,
+        )
 
     minimum_candles = max(
         30,
