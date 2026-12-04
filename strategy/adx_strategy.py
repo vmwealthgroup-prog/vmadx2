@@ -274,8 +274,10 @@ def evaluate(df: pd.DataFrame, settings: dict) -> dict:
         if index < rise_bars:
             return False
 
+        # ADX must be rising INCLUDING the candle being evaluated:
+        # adx[index] > adx[index-1] > ... (rise_bars comparisons).
         rising = all(
-            adx[index - i] > adx[index - i - 1]
+            adx[index - i + 1] > adx[index - i]
             for i in range(1, rise_bars + 1)
         )
 
@@ -339,7 +341,7 @@ def evaluate(df: pd.DataFrame, settings: dict) -> dict:
         "atr": round(latest_atr, 2),
         "adx_rising": bool(
             all(
-                adx[latest_index - i] > adx[latest_index - i - 1]
+                adx[latest_index - i + 1] > adx[latest_index - i]
                 for i in range(1, rise_bars + 1)
             )
         ),
