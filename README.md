@@ -76,7 +76,7 @@ pip install pytest && python -m pytest -q
 - `.env` is git-ignored. Never commit it.
 
 ## Known limitations — read before going live
-- **Candle feed is Yahoo Finance** (free, may lag ~1 minute). The stop is checked on closed candles, so a fast move can go past your stop before exit. Use 5m+ timeframes.
+- When **KOTAK** is selected, candle-feed errors now fail visibly and do not silently substitute Yahoo data. Select **YAHOO** explicitly only when you accept delayed data. The stop is checked on completed candles, so a fast move can go past your stop before exit. Use 5m+ timeframes.
 - Kotak response field names (`pTrdSymbol`, `pExpiryDate`, `lLotSize`, `nOrdNo`, `ordSt`, `avgPrc`) are parsed defensively. **Do one 1-lot live test** and watch `logs/bot.log`; if the format differs, adjust `broker/kotak_neo.py`.
 - Lot sizes in `config.py` (NIFTY 65, BANKNIFTY 30, FINNIFTY 60) are overridden by Kotak's scrip data when logged in. Check them with the exchange.
 - Paper P&L without Kotak login is an estimate (spot move × 0.5 delta).

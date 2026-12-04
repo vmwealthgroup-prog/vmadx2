@@ -83,4 +83,4 @@ def save_env(values: dict) -> None:
     for k, v in values.items():
         os.environ[k] = v
 
-APP_VERSION = "2026.12.01-1"
+APP_VERSION = "2026.12.04-1"

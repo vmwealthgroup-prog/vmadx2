@@ -211,10 +211,14 @@ class Trader:
                 self.data_source, self.data_note = "KOTAK", ""
                 return df
             except Exception as e:  # noqa: BLE001
-                self.data_note = f"Kotak data failed, using Yahoo: {e}"
-                log.warning(self.data_note)
+                self.data_source = "KOTAK ERROR"
+                self.data_note = f"Kotak candle feed unavailable; Yahoo fallback disabled: {e}"
+                log.error(self.data_note)
+                raise RuntimeError(self.data_note) from e
+
         df = get_candles(und["yf"], s["timeframe"])
         self.data_source = "YAHOO (delayed)"
+        self.data_note = "Yahoo selected explicitly; data may be delayed."
         return df
 
     def start_market_feed(self):
@@ -296,7 +300,10 @@ class Trader:
                     update_trailing_stop(pos, ev["high"], ev["low"], ev["atr"], s)
                 return
 
-            if not new_candle or not ev.get("signal"):
+            if not new_candle:
+                return
+            if not ev.get("signal"):
+                self.event(f"ADX no entry: {ev.get('reason') or 'strategy returned no signal'}")
                 return
             if not self.market_open(t):
                 return self.event(f"{ev['signal']} signal ignored: market closed")
@@ -337,10 +344,11 @@ class Trader:
         s = self.settings
         live = b is self.kotak
 
-        ltp = self.kotak.ltp(token) if live and token else None
+        ltp = None
         price = None
 
         if live:
+            ltp = self.kotak.ltp(token) if token else None
             if not ltp or float(ltp) <= 0:
                 raise RuntimeError(f"No valid live price for {symbol} - cannot set limit price")
 
@@ -348,6 +356,16 @@ class Trader:
             raw = float(ltp) * (1 + buf) if side == "B" else float(ltp) * (1 - buf)
             price = (math.ceil(raw / 0.05) if side == "B" else math.floor(raw / 0.05)) * 0.05
             price = max(round(price, 2), 0.05)
+        elif token and self.kotak.logged_in:
+            # PAPER execution may use a live option quote for realistic simulated fills.
+            # This is read-only market data; the order still goes only to PaperBroker.
+            try:
+                quote = self.kotak.ltp(token)
+                if quote is not None and float(quote) > 0:
+                    ltp = float(quote)
+                    price = ltp
+            except Exception as exc:  # noqa: BLE001
+                self.event(f"PAPER premium quote unavailable for {symbol}: {exc}", "warn")
 
         order = b.place(symbol, qty, side, price)
         order_no = order.get("order_no")
@@ -594,8 +612,12 @@ class Trader:
                 break  # unknown/pending: never send a 2nd sell (avoids accidental short)
             if not filled:
                 self.running = False
-                self.event("!!! LIVE EXIT NOT CONFIRMED - BOT STOPPED. SQUARE OFF MANUALLY IN KOTAK NEO APP !!!", "error")
-                return {"ok": False, "message": "Exit not confirmed - check Kotak Neo app"}
+                if live_pos:
+                    message = "LIVE exit not confirmed - bot stopped. Verify and square off manually in Kotak Neo."
+                else:
+                    message = "PAPER exit was not confirmed - bot stopped for safety."
+                self.event(message, "error")
+                return {"ok": False, "message": message}
 
             spot = self.last_eval.get("price", pos["ltp_underlying"])
 
@@ -645,7 +667,8 @@ class Trader:
     def status(self) -> dict:
         with self.lock:
             return {
-                "running": self.running, "live": self.live, "allow_live": config.ALLOW_LIVE,
+                "running": self.running, "live": self.live, "execution_mode": "LIVE" if self.live else "PAPER",
+                "allow_live": config.ALLOW_LIVE,
                 "kotak_logged_in": self.kotak.logged_in, "kotak_error": self.kotak.last_error,
                 "settings": self.settings, "underlyings": list(config.UNDERLYINGS.keys()),
                 "signal": self.last_eval, "position": self.position, "trades": self.trades[:50],
