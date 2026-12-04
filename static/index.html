@@ -139,7 +139,7 @@ let built=false,S={},cP,cA;
 const $=id=>document.getElementById(id);
 const fmt=(v,d=2)=>v==null||v===""?"-":Number(v).toFixed(d);
 function toast(m,bad){const t=$("toast");t.textContent=m;t.style.background=bad?"#da3633":"#1f6feb";t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",4000)}
-const PAGE_VERSION="2026.12.01-1";
+const PAGE_VERSION="2026.12.04-1";
 async function api(p,body){let j;try{const r=await fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
  if(!r.ok){j={ok:false,message:`Server error ${r.status} on /api/${p}. Close the black server window and run run_windows.bat again (old server still running).`}}else j=await r.json()}
  catch(e){j={ok:false,message:"Server not reachable - is run_windows.bat running?"}}
