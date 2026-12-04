@@ -44,6 +44,7 @@ canvas{max-height:260px}
     <span id="pTime" class="pill mut">--</span>
   </div>
 </header>
+<div id="halt" style="display:none;margin:10px 18px;padding:12px 14px;border:1px solid var(--r);border-radius:8px;background:#2d1517"></div>
 <main>
   <section class="card c4">
     <h2>Bot control</h2>
@@ -134,16 +135,33 @@ const FIELDS=[["underlying","Underlying","sel"],["timeframe","Timeframe","tf"],[
 ["tsl_activation_atr","TSL activate (×ATR)"],["tsl_distance_atr","TSL distance (×ATR)"],["exit_on_di_reverse","Exit on DI reverse","bool"],
 ["lots","Lots"],["lot_size","Lot size"],["strike_offset","Strike offset (0=ATM,-1=ITM)"],["expiry","Expiry DDMMMYYYY (blank=nearest)"],
 ["max_trades_per_day","Max trades/day"],["max_daily_loss","Max daily loss ₹"],["trade_start","Entry from"],["no_new_entry_after","No entry after"],
-["square_off_time","Square-off time"],["poll_seconds","Poll seconds"],["limit_buffer_pct","Limit buffer % (no market orders)"],["paper_delta","Paper delta est."]];
+["square_off_time","Square-off time"],["poll_seconds","Poll seconds"],["limit_buffer_pct","Limit buffer % (no market orders)"],["paper_delta","Paper delta est."],
+["intrabar_stop","Intrabar stop (live price)","bool"],["stop_confirm_ticks","Stop confirm ticks"],["max_signal_age_sec","Max signal age (s)"],
+["min_days_to_expiry","Min days to expiry (1=no 0DTE)"],["risk_per_trade_rs","Risk per trade ₹ (0=fixed lots)"],["max_lots","Max lots"],
+["max_premium_outlay_rs","Max premium outlay ₹ (0=off)"],["reconcile_every_sec","Reconcile every (s)"]];
 let built=false,S={},cP,cA;
 const $=id=>document.getElementById(id);
 const fmt=(v,d=2)=>v==null||v===""?"-":Number(v).toFixed(d);
 function toast(m,bad){const t=$("toast");t.textContent=m;t.style.background=bad?"#da3633":"#1f6feb";t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",4000)}
-const PAGE_VERSION="2026.12.04-1";
-async function api(p,body){let j;try{const r=await fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
+const PAGE_VERSION="2026.12.04-2";
+async function api(p,body){let j;try{const tok=(document.querySelector('meta[name="vmadx-token"]')||{}).content||"";const r=await fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json","X-VMADX-Token":tok},body:JSON.stringify(body||{})});
  if(!r.ok){j={ok:false,message:`Server error ${r.status} on /api/${p}. Close the black server window and run run_windows.bat again (old server still running).`}}else j=await r.json()}
  catch(e){j={ok:false,message:"Server not reachable - is run_windows.bat running?"}}
  toast(j.message||"OK",j.ok===false);load();return j}
+function renderHalt(st){const h=$("halt");const msgs=[];
+ if(st.manual_intervention)msgs.push("<b>MANUAL INTERVENTION:</b> "+st.manual_intervention);
+ if(st.entries_paused)msgs.push("<b>ENTRIES PAUSED:</b> "+st.entries_paused);
+ if(st.pnl_unknown)msgs.push("<b>LIVE P&amp;L INCOMPLETE:</b> a broker fill price was missing; new entries are blocked.");
+ if(!msgs.length){h.style.display="none";return}
+ const rc=st.reconcile||{};
+ h.innerHTML=msgs.map(m=>`<div>${m.replace(/</g,"&lt;").replace(/&lt;b>/g,"<b>").replace(/&lt;\/b>/g,"</b>")}</div>`).join("")
+  +`<div class="mut" style="margin-top:6px">Broker reconcile: ${rc.status||"-"} ${rc.detail||""} ${rc.at?("@ "+rc.at):""}</div>`
+  +`<div class="row" style="margin-top:8px"><button onclick="api('reconcile')">Reconcile now</button>`
+  +`<button class="br" onclick="ackHalt(false)">I verified in Kotak - resume</button>`
+  +(st.position?`<button onclick="ackHalt(true)">Position already closed in Kotak - clear local record</button>`:"")+`</div>`;
+ h.style.display="block"}
+function ackHalt(clear){const m=clear?"Confirm the position is ALREADY CLOSED in the Kotak app. This clears the bot's record and sends NO order.":"Confirm you checked Kotak positions and orders. No order is sent.";
+ if(confirm(m))api("ack_halt",{confirm:"ACK",clear_position:clear})}
 function login(){api("login",{totp:$("totp").value});$("totp").value=""}
 function goLive(){const c=prompt("REAL MONEY ORDERS will be placed in your Kotak account.\nType LIVE to confirm:");if(c)api("live",{enable:true,confirm:c})}
 async function kotak(w){
@@ -173,6 +191,7 @@ function charts(d,spot){if(!d.length)return;const L=d.map(x=>x.t.slice(5,16));
  cP.data.labels=L;cP.data.datasets[0].data=d.map(x=>x.c);cP.data.datasets[1].data=d.map((x,i)=>i===d.length-1&&spot!=null?spot:null);cP.update();
  cA.data.labels=L;cA.data.datasets[0].data=d.map(x=>x.adx);cA.data.datasets[1].data=d.map(x=>x.pdi);cA.data.datasets[2].data=d.map(x=>x.mdi);cA.update()}
 async function load(){let st;try{st=await (await fetch("/api/status")).json()}catch(e){return}
+ try{renderHalt(st)}catch(e){}
  const API_BASE = window.location.origin.startsWith("http")
   ? ""
   : "http://localhost:8000"; // change to your backend port

@@ -94,3 +94,7 @@ Options can lose 100% of premium. This is a tool, not financial advice. Paper-tr
 
 - **No market orders** for retail algo trading. All entries/exits are LIMIT orders at LTP ± `limit_buffer_pct`; unfilled exits retry with a wider buffer (max 20%).
 - **Static IP is mandatory** for order APIs since 1 Apr 2026. Whitelist your IP in Kotak Neo and log in from that same IP: https://www.kotakneo.com/platform/kotak-neo-trade-api/static-ip-details/ . A home connection with a changing IP will get orders rejected; a VPS with a fixed IP is recommended.
+
+
+## Hardening
+See [docs/HARDENING.md](docs/HARDENING.md) for the safety/risk changes, new settings, what is verified and what still needs a 1-lot live test.

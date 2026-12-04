@@ -9,17 +9,35 @@ def env(key: str, default: str = "") -> str:
     return os.getenv(key, default).strip()
 
 
+def secret(key: str, default: str = "") -> str:
+    """Environment/.env value first; else the OS credential store IF the optional `keyring` package
+    is installed (python -m keyring set vmadx2 KOTAK_MPIN). Lets you keep the MPIN / TOTP secret
+    out of the .env file entirely."""
+    value = env(key, default)
+    if value:
+        return value
+    try:
+        import keyring  # optional dependency
+        return (keyring.get_password("vmadx2", key) or "").strip()
+    except Exception:  # noqa: BLE001  (not installed / no backend)
+        return ""
+
+
 KOTAK = {
     "environment": env("KOTAK_ENVIRONMENT", "prod"),
     "consumer_key": env("KOTAK_CONSUMER_KEY"),
     "mobile_number": env("KOTAK_MOBILE_NUMBER"),
     "ucc": env("KOTAK_UCC"),
-    "mpin": env("KOTAK_MPIN"),
-    "totp_secret": env("KOTAK_TOTP_SECRET"),
+    "mpin": secret("KOTAK_MPIN"),
+    "totp_secret": secret("KOTAK_TOTP_SECRET"),
 }
 
 ALLOW_LIVE = env("ALLOW_LIVE", "false").lower() == "true"
 HOST = env("HOST", "127.0.0.1")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+# Host headers the dashboard answers to (blocks DNS-rebinding). Add names only if you proxy it yourself.
+ALLOWED_HOSTS = {h.strip().strip("[]").lower() for h in
+                 env("ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]").split(",") if h.strip()}
 PORT = int(env("PORT", "8000"))
 
 # Underlyings supported. yf = Yahoo symbol used for candles, step = strike gap.
@@ -101,7 +119,12 @@ def save_env(values: dict) -> None:
     lines += [f"{k}={_q(v)}" for k, v in values.items() if k not in done]
     with open(ENV_PATH, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    if os.name == "posix":  # owner-only read/write (Windows: protect the folder instead)
+        try:
+            os.chmod(ENV_PATH, 0o600)
+        except OSError:
+            pass
     for k, v in values.items():
         os.environ[k] = v
 
-APP_VERSION = "2026.12.04-1"
+APP_VERSION = "2026.12.04-2"
