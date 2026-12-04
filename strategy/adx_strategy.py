@@ -330,6 +330,7 @@ def evaluate(df: pd.DataFrame, settings: dict) -> dict:
         "cross_time": str(cross_time) if cross_time is not None else None,
         "time": str(indicators.index[-1]),
         "price": round(latest_close, 2),
+        "open": float(current_candle["open"]) if "open" in current_candle.index else None,
         "high": float(current_candle["high"]),
         "low": float(current_candle["low"]),
         "adx": round(latest_adx, 2),

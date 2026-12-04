@@ -111,6 +111,7 @@ class KotakNeo:
         self.feed_error = ""
         self.latest_index_price = None
         self.latest_index_time = None
+        self.latest_index_ts = None  # time.time() of the last index tick (staleness checks)
 
         # Bounded in-memory profiling; no per-tick disk writes.
         self._profile_lock = threading.Lock()
@@ -194,6 +195,7 @@ class KotakNeo:
                                          else getattr(message, "last_traded_price", None))
                                 if value not in (None, ""):
                                     self.latest_index_price = float(value)
+                                    self.latest_index_ts = time.time()
                                     self.latest_index_time = dt.datetime.now(
                                         dt.timezone(dt.timedelta(hours=5, minutes=30))
                                     ).strftime("%H:%M:%S")
@@ -238,7 +240,7 @@ class KotakNeo:
         if self.latest_index_price is None:
             return None
         return {"price": self.latest_index_price, "time": self.latest_index_time,
-                "status": self.feed_status, "error": self.feed_error}
+                "ts": self.latest_index_ts, "status": self.feed_status, "error": self.feed_error}
 
     # ---------- market data (needs only consumer key, no TOTP) ----------
     def data_client(self):

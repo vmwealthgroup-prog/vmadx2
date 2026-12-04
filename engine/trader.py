@@ -8,12 +8,14 @@ import threading
 import time
 from collections import deque
 
+import pandas as pd
+
 import config
 import engine.state as state_store
 from broker.kotak_neo import KotakNeo, net_positions
 from broker.paper import PaperBroker
-from data.market_data import closed_only, get_candles
-from strategy.adx_strategy import evaluate, stop_hit, update_trailing_stop
+from data.market_data import MINUTES, closed_only, get_candles
+from strategy.adx_strategy import evaluate, get_gap_aware_exit_price, stop_hit, update_trailing_stop
 
 log = logging.getLogger("engine")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -64,6 +66,8 @@ class Trader:
         self.data_note = ""
         self.spot = None
         self.spot_time = None
+        self.spot_obs_ts = 0.0   # wall-clock time of the last REAL price observation
+        self._premium_cache = (None, None)
         self._spot_ts = 0.0
         self._last_data_refresh = 0.0
         self._premium_quote_ts = 0.0
@@ -472,6 +476,7 @@ class Trader:
         quote = self.kotak.index_quote()
         if quote and self.kotak._feed_name == config.UNDERLYINGS[self.settings["underlying"]]["kotak"]:
             self.spot, self.spot_time = quote["price"], quote["time"]
+            self.spot_obs_ts = quote.get("ts") or time.time()
             return
         if not force and time.time() - self._spot_ts < 3:
             return
@@ -481,8 +486,36 @@ class Trader:
         try:
             self.spot = self.kotak.index_ltp(config.UNDERLYINGS[self.settings["underlying"]]["kotak"])
             self.spot_time = now_ist().strftime("%H:%M:%S")
+            self.spot_obs_ts = time.time()
         except Exception as e:  # noqa: BLE001
             self.data_note = f"Live quote failed: {e}"
+
+    def _spot_fresh(self, max_age: float = 15.0) -> bool:
+        return self.spot is not None and self.spot_obs_ts > 0 and (time.time() - self.spot_obs_ts) <= max_age
+
+    def _signal_age_seconds(self, ev: dict, now):
+        """Seconds since the signal candle CLOSED (negative = candle still open / clock skew)."""
+        try:
+            start = pd.Timestamp(ev["time"])
+            if start.tzinfo is None:
+                start = start.tz_localize(IST)
+            end = start.to_pydatetime() + dt.timedelta(minutes=int(MINUTES.get(self.settings["timeframe"], 5)))
+            return (now - end).total_seconds()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _fetch_premium_quote(self):
+        """Option premium quote for the open position, fetched WITHOUT the engine lock."""
+        pos = self.position
+        if not pos or not pos.get("token") or not self.kotak.logged_in:
+            return
+        if time.time() - self._premium_quote_ts < 3:
+            return
+        self._premium_quote_ts = time.time()
+        try:
+            self._premium_cache = (pos["token"], self.kotak.ltp(pos["token"]))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Premium quote failed: %s", exc)
 
     def refresh_data(self):
         started = time.perf_counter()
@@ -520,6 +553,7 @@ class Trader:
         if not ev:
             return
         self.update_spot()
+        self._fetch_premium_quote()
         with self.lock:
             self._tick_locked(ev, refresh_data, allow_entries)
 
@@ -539,10 +573,37 @@ class Trader:
             self._mark_to_market(ev)
             if t.time() >= hhmm(s["square_off_time"]):
                 return self.exit_position("Time square-off")
+
+            pos = self.position
+            # Daily loss limit counts the OPEN position too, not just closed trades.
+            realised = self.live_day_pnl if pos.get("mode") == "LIVE" else self.paper_day_pnl
+            open_pnl = pos.get("pnl")
+            if open_pnl is not None and realised + open_pnl <= -abs(float(s["max_daily_loss"])):
+                self.halted_reason = "Max daily loss reached (incl. open P&L)"
+                return self.exit_position(
+                    f"Daily loss limit: realised {realised:+.0f} + open {open_pnl:+.0f}")
+
+            # Intrabar stop on the live underlying price. Needs several DISTINCT fresh
+            # observations beyond the stop so a single bad tick cannot trigger an exit.
+            if s.get("intrabar_stop", True) and self._spot_fresh():
+                price = self.spot
+                beyond = price <= pos["stop"] if pos["side"] == "CE" else price >= pos["stop"]
+                if beyond:
+                    if pos.get("breach_ts") != self.spot_obs_ts:
+                        pos["breach_n"] = int(pos.get("breach_n") or 0) + 1
+                        pos["breach_ts"] = self.spot_obs_ts
+                    if pos["breach_n"] >= max(1, int(s.get("stop_confirm_ticks", 2))):
+                        return self.exit_position(
+                            f"Intrabar stop {pos['stop']:.2f} (price {price:.2f})", spot_hint=price)
+                else:
+                    pos["breach_n"], pos["breach_ts"] = 0, None
+
             if new_candle and ev.get("atr"):
-                pos = self.position
                 if stop_hit(pos, ev["high"], ev["low"]):
-                    return self.exit_position(f"Stop hit @ {pos['stop']:.2f}")
+                    px = None
+                    if ev.get("open") is not None:
+                        px = get_gap_aware_exit_price(pos, ev["open"], ev["high"], ev["low"])
+                    return self.exit_position(f"Stop hit @ {pos['stop']:.2f}", spot_hint=px)
                 if s["exit_on_di_reverse"] and (
                     (pos["side"] == "CE" and not ev["bull_trend"]) or (pos["side"] == "PE" and ev["bull_trend"])):
                     return self.exit_position("Opposite DI crossover")
@@ -570,9 +631,17 @@ class Trader:
         active_day_pnl = self.live_day_pnl if self.live else self.paper_day_pnl
         self.day_pnl = active_day_pnl
 
-        if active_day_pnl <= -abs(float(s["max_daily_loss"])):
-            self.halted_reason = "Max daily loss reached"
+        if self.halted_reason.startswith("Max daily loss") or active_day_pnl <= -abs(float(s["max_daily_loss"])):
+            self.halted_reason = self.halted_reason or "Max daily loss reached"
             return self.event(f"{ev['signal']} signal ignored: {self.halted_reason}", "warn")
+
+        age = self._signal_age_seconds(ev, t)
+        if age is not None and age > float(s.get("max_signal_age_sec", 90)):
+            return self.event(
+                f"{ev['signal']} signal ignored: stale ({age:.0f}s after its candle closed; "
+                f"limit {s.get('max_signal_age_sec', 90)}s)", "warn")
+        if self.live and not self._spot_fresh(30):
+            return self.event(f"{ev['signal']} LIVE entry blocked: underlying price feed is stale", "warn")
 
         self.enter_position(ev)
 
@@ -821,11 +890,10 @@ class Trader:
         is_live = pos.get("mode") == "LIVE"
         if is_live and not (pos.get("token") and self.kotak.logged_in):
             pos["ltp_premium"] = None
-        elif (pos.get("token") and self.kotak.logged_in and
-                time.time() - self._premium_quote_ts >= 3):
-            self._premium_quote_ts = time.time()
-            p = self.kotak.ltp(pos["token"])
-            pos["ltp_premium"] = p if p is not None else None
+        elif pos.get("token") and self.kotak.logged_in:
+            token, quote = self._premium_cache
+            if token == pos["token"] and quote is not None:
+                pos["ltp_premium"] = quote
 
         pnl = self._pnl(pos, pos.get("ltp_premium"), ev["price"])
         pos["pnl"] = round(pnl, 2) if pnl is not None else None
@@ -867,14 +935,14 @@ class Trader:
         self._persist()
         return trade
 
-    def exit_position(self, reason: str) -> dict:
+    def exit_position(self, reason: str, spot_hint=None) -> dict:
         with self.lock:
             pos = self.position
             if not pos:
                 return {"ok": False, "message": "No open position"}
             live_pos = pos["mode"] == "LIVE"
             b = self.kotak if live_pos else self.paper
-            spot = self.last_eval.get("price", pos["ltp_underlying"])
+            spot = spot_hint if spot_hint is not None else self.last_eval.get("price", pos["ltp_underlying"])
 
             if live_pos:
                 sellable, note = self._live_exit_qty(pos)

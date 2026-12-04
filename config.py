@@ -57,6 +57,9 @@ DEFAULT_SETTINGS = {
     # SEBI: market orders are NOT allowed for retail algo trading -> always LIMIT at LTP +/- buffer
     "limit_buffer_pct": 2.0,    # buy at LTP+2%, sell at LTP-2%; exit retries widen to 4% then 8%
     "paper_delta": 0.5,         # paper P&L estimate = underlying move * delta
+    "intrabar_stop": True,      # also check the stop against the live underlying price, not only closed candles
+    "stop_confirm_ticks": 2,    # distinct fresh price observations beyond the stop before exiting (bad-tick filter)
+    "max_signal_age_sec": 90,   # ignore a signal whose candle closed longer ago than this (stale data / restart)
     "reconcile_every_sec": 60,  # LIVE: compare bot vs broker positions this often (read-only)
 }
 
